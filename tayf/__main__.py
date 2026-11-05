@@ -14,8 +14,10 @@ def main() -> None:
     s.add_argument("--port", type=int, default=8000)
     s.add_argument("--data", default="data", help="Folder for the database and recordings")
 
-    g = sub.add_parser("synth", help="Write the synthetic test scene")
-    g.add_argument("--out", default="data/recordings/synthetic_scene")
+    g = sub.add_parser("synth", help="Write a synthetic test recording")
+    g.add_argument("--scene", default="default", choices=["default", "am"],
+                   help="default: tone + WBFM + OOK at 100 MHz; am: AM at 120.700 MHz (1 kHz, 60 %%)")
+    g.add_argument("--out", help="Base path (default: data/recordings/synthetic_<scene>)")
     g.add_argument("--datatype", default="ci8", choices=["ci8", "ci16_le", "cf32_le"])
 
     r = sub.add_parser("import-raw", help="Add SigMF metadata to a raw I/Q file (e.g. hackrf_transfer)")
@@ -35,8 +37,11 @@ def main() -> None:
         from .api.app import create_app
         uvicorn.run(create_app(a.data), host=a.host, port=a.port)
     elif a.cmd == "synth":
-        from .synth import write_scene
-        print(write_scene(Path(a.out), datatype=a.datatype))
+        from .synth import write_am, write_scene
+        if a.scene == "am":
+            print(write_am(Path(a.out or "data/recordings/synthetic_am"), datatype=a.datatype))
+        else:
+            print(write_scene(Path(a.out or "data/recordings/synthetic_scene"), datatype=a.datatype))
     elif a.cmd == "import-raw":
         from .core.models import ReceiverSettings
         from .core.sigmf_io import import_raw

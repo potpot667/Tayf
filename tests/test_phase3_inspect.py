@@ -124,7 +124,20 @@ def test_live_capture_is_fresh_and_long(tmp_path):
 
 def test_neighbours_in_the_channel_are_not_measured():
     fm = lambda off, dev: at(off, 10 ** (-25 / 20) * np.exp(1j * dev / 3e3 * np.sin(2 * np.pi * 3e3 * T)))
-    x = noise() + fm(0, 40e3) + fm(250e3, 40e3) + fm(-230e3, 40e3)          # a station with close neighbours
+    # a station with close neighbours, inside the channel cut around it (+-160 kHz for a 120 kHz request)
+    x = noise() + fm(0, 40e3) + fm(170e3, 40e3) + fm(-175e3, 40e3)
     r = inspect(x, FS, 0, 120e3)
     assert r.obw_hz < 120e3 and abs(r.offset_hz) < 2e3
     assert any("Other signals" in n for n in r.notes)
+
+
+def test_signal_wider_than_the_requested_width_gets_no_hints():
+    """An FM station seen through a 20 kHz window swings in and out of it: it looks bursty
+    or digital. The Inspector must say the width is too small and give no modulation hint."""
+    dev, fm = 60e3, 3e3
+    x = noise() + at(100e3, 10 ** (-25 / 20) * np.exp(1j * dev / fm * np.sin(2 * np.pi * fm * T)))
+    r = inspect(x, FS, 100e3, 20e3)
+    assert r.signal_found and r.width_warning and "wider" in r.width_warning
+    assert r.hints == [] and r.symbol_rate_hz is None and r.constellation_order is None and r.am_depth is None
+    ok = inspect(x, FS, 100e3, 150e3)                                      # the right width: no warning
+    assert ok.width_warning is None

@@ -29,12 +29,22 @@ from scipy import ndimage
 from .detect import fcme, threshold_factor
 from scipy import signal as sps
 
+OTHER_MIN_DB = 6.0              # a neighbour in the channel must stand this far over the noise
+OTHER_MAX_BELOW_DB = 30.0       # ... and be within this of our signal's peak (else: our own sidelobes)
+AM_MIN_CARRIER = 0.25           # AM check: share of power in the carrier line ...
+AM_MIN_DEPTH = 0.1              # ... and envelope swing (sine-equivalent depth)
 MIN_CHANNEL_HZ = 20e3           # narrowest channel kept (tones, narrow bursts)
 ON_DB, OFF_DB = 6.0, 3.0        # burst detection on the envelope (over the noise)
 ENV_WIN = 4                     # envelope smoothing (channel samples; the channel is >= 3x the signal's width)
 MIN_RUN = 3                     # bursts or gaps shorter than this many samples are noise
 CONST_ENV_CV = 0.15             # |x| varying less than this (std/mean) = constant envelope (FM, FSK)
 MAX_POINTS = 2000               # longest array sent to the dashboard per view
+EDGE_FRAC = 0.35                # signal reaching this far into the analysed channel (|f| / fs_channel) ...
+WIDER_RATIO = 1.3               # ... or an OBW this many times the requested width = wider than asked
+FOUND_SNR_DB = 6.0              # below this (and no clear bursts) there is no reliable signal
+FOUND_BURST_DB = 10.0           # ... a bursty signal counts if its pulses stand this far over the noise
+MIN_SYMBOLS_PER_PULSE = 20      # a symbol-rate line needs many symbols inside each pulse (else it is the pulse train)
+SYMBOL_LINE_DB = 15.0           # |x|^2 line over its surroundings to count as a symbol rate
 
 
 @dataclass
@@ -46,9 +56,13 @@ class Bursts:
     gap_ms: dict = field(default_factory=dict)
     period_ms: float | None = None                    # median start-to-start
     on_power_dbfs: float | None = None                # power while on (the average includes the gaps)
-    packets: int = 0                                  # groups of bursts split by long silences (key fobs)
-    packet_ms: dict = field(default_factory=dict)
-    packet_period_ms: float | None = None
+    packets: int = 0                                  # frames: groups of pulses split by long silences (key fobs)
+    packet_ms: dict = field(default_factory=dict)     # lengths of COMPLETE frames only
+    packet_period_ms: float | None = None             # start to start, frames whose start was captured
+    frames_complete: int = 0                          # frames with both ends inside the capture
+    frames_partial: int = 0                           # frames cut by the start or end of the capture
+    stray_pulses: int = 0                             # isolated pulses between frames (noise spikes, not frames)
+    pulses_per_frame: float | None = None             # median, complete frames
 
 
 @dataclass
@@ -68,6 +82,13 @@ class Inspection:
     constellation_order: int | None  # residual-rotation fit: 2 (BPSK-like) or 4 (QPSK-like), a hint
     notes: list[str]
     views: dict                     # downsampled arrays for the dashboard
+    carrier_fraction: float = 0.0   # share of the signal's power in its strongest single line (a carrier)
+    am_depth: float | None = None   # AM-like signals: modulation depth (sine-equivalent peak, 0-1)
+    am_audio_hz: float | None = None  # ... and the audio tone, when one tone dominates the envelope
+    signal_found: bool = True       # False: nothing reliable at the requested frequency (no measurements, no hints)
+    hints: list = field(default_factory=list)   # uncertain interpretations: {name, value, basis}
+    symbol_line_db: float | None = None          # strength of the |x|^2 line behind the symbol-rate hint
+    width_warning: str | None = None             # set when the signal is wider than the requested width
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -75,6 +96,45 @@ class Inspection:
 
 def _thin(a: np.ndarray, n: int = MAX_POINTS) -> np.ndarray:
     return a[:: max(1, len(a) // n)][:n]
+
+
+def _minmax(t: np.ndarray, ys: list, n: int) -> tuple:
+    """Decimate for drawing without losing short events: each bucket gives its min and
+    its max (drawn as a vertical stroke). Plain decimation (every k-th sample) would
+    skip most of a pulse train and could even show a false (aliased) pattern."""
+    if len(t) <= n:
+        return t, ys
+    k = int(np.ceil(len(t) / (n // 2)))
+    m = len(t) // k * k
+    tt = np.repeat(t[:m:k], 2)
+    out = []
+    for y in ys:
+        r = y[:m].reshape(-1, k)
+        out.append(np.column_stack([r.min(axis=1), r.max(axis=1)]).ravel())
+    return tt, out
+
+
+def time_views(series: dict, t0_s: float | None = None, t1_s: float | None = None, n: int = MAX_POINTS) -> dict:
+    """Envelope, I/Q and instantaneous frequency between t0 and t1 (seconds into the
+    capture), at full resolution when few samples are in view, min/max-decimated otherwise.
+    Used for the full view and for zooming in (down to single channel samples)."""
+    fs = series["fs"]
+    N = len(series["env"])
+    a = 0 if t0_s is None else int(np.clip(round(t0_s * fs), 0, N - 2))
+    b = N if t1_s is None else int(np.clip(round(t1_s * fs), a + 2, N))
+    t = np.arange(a, b) / fs * 1e3
+    te, (env,) = _minmax(t, [series["env"][a:b]], n)
+    tq, (i, q) = _minmax(t, [series["yb"][a:b].real, series["yb"][a:b].imag], n)
+    inst = series["inst"][a:min(b, len(series["inst"]))]
+    tf, (fhz,) = _minmax(t[:len(inst)], [inst], n)
+    return {
+        "t0_ms": round(a / fs * 1e3, 6), "t1_ms": round(b / fs * 1e3, 6), "full_ms": round(N / fs * 1e3, 6),
+        "decimated": bool(len(t) > n), "sample_us": round(1e6 / fs, 3),
+        "envelope": {"t_ms": te.round(6).tolist(), "db": np.round(10 * np.log10(env + 1e-30), 2).tolist(),
+                     "on_db": series["on_db"]},
+        "iq": {"t_ms": tq.round(6).tolist(), "i": i.round(5).tolist(), "q": q.round(5).tolist()},
+        "inst_freq": {"t_ms": tf.round(6).tolist(), "hz": np.round(fhz, 1).tolist()},
+    }
 
 
 def channelize(x: np.ndarray, fs: float, offset_hz: float, width_hz: float) -> tuple[np.ndarray, float]:
@@ -169,20 +229,38 @@ def _bursts(env: np.ndarray, fs_env: float, noise_power: float, min_run: int = M
     lengths = [b - a for a, b in full]
     gaps = [s - e for e, s in zip(ends[:-1], starts[1:])]
     period = ms(np.median(np.diff(starts))) if len(starts) > 2 else None
-    # Packets: bursts separated by silences much longer than the typical gap
+    # Frames: groups of pulses separated by silences much longer than the typical gap
+    # (a key fob: ~1 ms pulses in frames of hundreds of ms, 10+ ms apart).
     packets, packet_len, packet_period = 0, {}, None
+    n_complete = n_partial = n_stray = 0
+    ppf = None
     if len(gaps) >= 2:
         long_gap = max(5 * np.median(gaps), 2 * min_run)
         splits = [i + 1 for i, g in enumerate(gaps) if g > long_gap]
         if splits:
             bounds = [0] + splits + [len(starts)]
-            groups = [(starts[a], ends[b - 1]) for a, b in zip(bounds[:-1], bounds[1:])]
-            packets = len(groups)
-            whole = [(a, b) for a, b in groups if a > 0 and b < len(on)]
-            packet_len = stat([b - a for a, b in whole])
-            packet_period = ms(np.median(np.diff([a for a, _ in groups]))) if len(groups) > 2 else None
-    return Bursts(False, int(len(starts)), duty, stat(lengths), stat(gaps), period, on_power,
-                  packets, packet_len, packet_period), on
+            groups = list(zip(bounds[:-1], bounds[1:]))                       # pulse index ranges
+            sizes = np.array([b - a for a, b in groups])
+            # an isolated pulse or two between frames of many pulses is a noise spike, not a frame
+            # (judged against the largest group: with two blips and one frame the median is a blip)
+            stray = sizes < 3 if sizes.max() >= 10 else np.zeros(len(groups), bool)
+            n_stray = int(sizes[stray].sum())
+            frames = [(starts[a], ends[b - 1], b - a) for (a, b), st in zip(groups, stray) if not st]
+            # a frame closer to the capture's start or end than a frame gap may have been cut there
+            whole = [(a, b, k) for a, b, k in frames if a >= long_gap and len(on) - b >= long_gap]
+            packets, n_complete = len(frames), len(whole)
+            n_partial = packets - n_complete
+            packet_len = stat([b - a for a, b, _ in whole])
+            ppf = float(np.median([k for *_, k in whole])) if whole else None
+            started = [a for a, _, _ in frames if a >= long_gap]              # starts that were captured
+            packet_period = ms(np.median(np.diff(started))) if len(started) >= 2 else None
+            if n_stray:                                                       # pulse statistics without them
+                keep = [i for (a, b), st in zip(groups, stray) if not st for i in range(a, b)]
+                lengths = [ends[i] - starts[i] for i in keep if starts[i] > 0 and ends[i] < len(on)]
+                kept = set(keep)
+                gaps = [starts[i + 1] - ends[i] for i in keep[:-1] if i + 1 in kept]
+    return Bursts(False, int(len(starts)) - n_stray, duty, stat(lengths), stat(gaps), period, on_power,
+                  packets, packet_len, packet_period, n_complete, n_partial, n_stray, ppf), on
 
 
 def _fsk_levels(inst_f: np.ndarray, on: np.ndarray, width_hz: float) -> list[float]:
@@ -199,7 +277,37 @@ def _fsk_levels(inst_f: np.ndarray, on: np.ndarray, width_hz: float) -> list[flo
     return levels if len(levels) >= 2 and min(np.diff(levels)) > 0.25 * width_hz else levels[:1]
 
 
-def _symbol_rate(y: np.ndarray, fs: float, obw: float) -> float | None:
+def _carrier_fraction(f: np.ndarray, p: np.ndarray, noise: float, mine: np.ndarray, sig_power: float) -> float:
+    """Share of the signal's power in its strongest line (+-3 bins: the window's main lobe).
+    AM, OOK/ASK and weak-index FM have a carrier; PSK/QAM, FSK with balanced data do not."""
+    if sig_power <= 0 or not mine.any():
+        return 0.0
+    k = int(np.argmax(np.where(mine, p, 0)))
+    sl = slice(max(k - 3, 0), k + 4)
+    return float(min(1.0, np.sum(np.maximum(p[sl] - noise, 0)) * (f[1] - f[0]) / sig_power))
+
+
+def _am(yb: np.ndarray, fs: float, noise_power: float) -> tuple[float, float | None]:
+    """Modulation depth and audio tone from the envelope of a carrier.
+
+    For AM, |x| = A (1 + m s(t)). Its spread around the mean, minus the spread the
+    noise alone causes (variance ~ noise power / 2 at good SNR), gives m * rms(s);
+    for a sine s, rms = 1/sqrt(2), so m = sqrt(2) * std / mean (a sine-equivalent depth).
+    The audio tone is reported only when one line holds most of the envelope's power."""
+    a = np.abs(yb)
+    mean = a.mean()
+    var = max(a.var() - noise_power / 2, 0.0)
+    depth = float(np.sqrt(2 * var) / (mean + 1e-20))
+    ac = a - mean
+    spec = np.abs(np.fft.rfft(ac * np.hanning(len(ac)))) ** 2
+    f = np.fft.rfftfreq(len(ac), 1 / fs)
+    spec[f < 20] = 0                                    # slow fading is not audio
+    k = int(np.argmax(spec))
+    tone = spec[max(k - 3, 0):k + 4].sum() / (spec.sum() + 1e-30)
+    return depth, (float(f[k]) if tone > 0.5 else None)
+
+
+def _symbol_rate(y: np.ndarray, fs: float, obw: float) -> tuple[float, float] | None:
     """The spectral line of |y|^2 at the symbol rate (linear modulations only)."""
     e = np.abs(y) ** 2
     e = e - e.mean()
@@ -211,10 +319,10 @@ def _symbol_rate(y: np.ndarray, fs: float, obw: float) -> float | None:
         return None
     k = np.argmax(np.where(band, spec, 0))
     line_db = 20 * np.log10(spec[k] / (np.median(spec[band]) + 1e-20))
-    return float(f[k]) if line_db > 15 else None
+    return (float(f[k]), float(line_db)) if line_db > SYMBOL_LINE_DB else None
 
 
-def _constellation(y: np.ndarray, fs: float, rs: float) -> tuple[np.ndarray, int]:
+def _constellation(y: np.ndarray, fs: float, rs: float) -> tuple[np.ndarray, int, float]:
     """Sample at the symbol instants, then remove the residual frequency and phase.
 
     M-th power method: raising M-PSK symbols to the power M removes the data, leaving
@@ -228,17 +336,20 @@ def _constellation(y: np.ndarray, fs: float, rs: float) -> tuple[np.ndarray, int
     pts = pts / (np.sqrt(np.mean(np.abs(pts) ** 2)) + 1e-20)
     n = 1 << int(np.ceil(np.log2(len(pts)) + 2))
     best, best_ratio, best_f = 2, 0.0, 0.0
+    ratios = {}
     for m in (2, 4):
         spec = np.abs(np.fft.fft(pts ** m, n))
         k = int(np.argmax(spec))
         ratio = spec[k] / (np.mean(spec) + 1e-20)
+        ratios[m] = ratio
         if ratio > best_ratio:
             best, best_ratio, best_f = m, ratio, np.fft.fftfreq(n)[k] / m      # cycles per symbol
     pts = pts * np.exp(-2j * np.pi * best_f * np.arange(len(pts)))
     # what is left: a slow phase wander, followed with a running average of the M-th power
     ph = np.unwrap(np.angle(sps.lfilter(np.ones(64) / 64, 1, pts ** best))) / best
     pts = pts * np.exp(-1j * ph)
-    return pts, best
+    # how much sharper the winning order's line is than the other's (1 = no preference)
+    return pts, best, float(best_ratio / (ratios[6 - best] + 1e-20))
 
 
 def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned_hz: float = 0.0) -> Inspection:
@@ -254,9 +365,19 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     k_eff = max(1.0, 0.95 * (2 * len(y) / nfft - 1))  # Welch segments (50 % overlap)
     noise, clean = fcme(p, threshold_factor(1e-3, k_eff))   # the detector's noise estimate, inside the channel
     mine = own_signal(f, ~clean, width_hz)
-    if (~clean & ~mine).any():
+    # other signals: pieces outside ours that stand clear of the noise (single-bin
+    # FCME false alarms, ~pfa x bins of them, are not signals)
+    # ... and that are not far weaker than ours (a signal's own skirts and sidelobes, e.g. the
+    # comb of a pulse train, lie tens of dB down and are excluded from its measurement anyway)
+    peak = p[mine].max() if mine.any() else 0.0
+    if (~clean & ~mine & (p > noise * 10 ** (OTHER_MIN_DB / 10)) & (p > peak * 10 ** (-OTHER_MAX_BELOW_DB / 10))).any():
         notes.append("Other signals share this channel; only the one at the requested frequency is measured.")
     centre, obw, bw26, sig_power = _bandwidths(f, p, noise, mine)
+    # Wider than the width asked for: the signal reaches the edge of what is analysed, or
+    # its occupied bandwidth is well over the request. Only a slice of it is seen (an FM
+    # station through a 20 kHz window swings in and out and looks bursty or digital), so
+    # bandwidths are lower bounds and no modulation hint is given.
+    too_narrow = bool(mine.any() and (np.abs(f[mine]).max() >= EDGE_FRAC * fsc or obw > WIDER_RATIO * width_hz))
     if obw >= 0.8 * fsc:
         notes.append("The signal fills most of the channel: the bandwidths may be underestimated.")
     noise_in_obw = noise * max(obw, fsc / nfft)
@@ -285,15 +406,83 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     ys = yc[on] if not bursts.continuous and on.sum() > 1000 else yc
     mag = np.abs(ys)
     const_env = mag.std() / (mag.mean() + 1e-20) < CONST_ENV_CV and snr > 15
-    rs = None if const_env else _symbol_rate(ys, fsc, max(obw, 1e3))
-    const, order = (None, None)
-    if rs:
-        const, order = _constellation(ys, fsc, rs)
+    # AM-like: a continuous carrier whose envelope swings (more than noise would make
+    # it). Its |x|^2 has a line at the audio tone, which must not be read as a symbol rate.
+    carrier = _carrier_fraction(f, p, noise, mine, sig_power)
+    am_depth = am_audio = None
+    if bursts.continuous and not const_env and carrier >= AM_MIN_CARRIER and not too_narrow:
+        depth, audio = _am(yb, fsc, noise_power)
+        if depth >= AM_MIN_DEPTH:
+            am_depth, am_audio = round(depth, 3), (None if audio is None else round(audio, 1))
+    # On/off keying (OOK/ASK): bursts of a carrier. Its pulse train puts lines in |x|^2 that
+    # are not a symbol rate; the information is in the pulse timing.
+    ook = bool(not bursts.continuous and bursts.count >= 3 and carrier >= AM_MIN_CARRIER and not too_narrow)
+    found = bool(mine.any() and (snr >= FOUND_SNR_DB or (
+        not bursts.continuous and bursts.on_power_dbfs is not None
+        and bursts.on_power_dbfs - 10 * np.log10(noise_power) >= FOUND_BURST_DB)))
+    line = None if (const_env or am_depth is not None or ook or not found or too_narrow) else _symbol_rate(ys, fsc, max(obw, 1e3))
+    rs, line_db = line if line else (None, None)
+    if rs is not None:
+        # a real symbol rate gives many symbols inside each pulse; a few means the line is the pulses' own rhythm
+        span_s = (bursts.length_ms.get("median", 0) / 1e3) if not bursts.continuous else len(ys) / fsc
+        if rs * span_s < MIN_SYMBOLS_PER_PULSE:
+            notes.append(f"A |x|^2 line at {rs:.0f} Hz was ignored: only {rs * span_s:.0f} symbols would fit in a "
+                         "pulse, so it comes from the pulse pattern, not from symbols.")
+            rs = line_db = None
+    const, order, sharp = (None, None, None)
+    if not found:
+        pass
+    elif ook:
+        notes.append(f"On/off keyed (OOK/ASK-like): pulses of a carrier ({100 * carrier:.0f} % of the power in one "
+                     "line). The information is in the pulse timing (lengths, gaps, frames), so there is no "
+                     "constellation; a bit slicer comes in Phase 5.")
+    elif am_depth is not None:
+        notes.append(f"AM-like: a steady carrier ({100 * carrier:.0f} % of the power) whose envelope swings by "
+                     f"{100 * am_depth:.0f} %" + (f" at {am_audio:.0f} Hz" if am_audio else "") +
+                     ". The information is in the envelope (audio), not in symbols, so there is no constellation. "
+                     "(A hint: continuous ASK looks similar; the classifier decides.)")
+    elif rs:
+        const, order, sharp = _constellation(ys, fsc, rs)
     elif const_env:
         notes.append("Constant envelope (FM, FSK, GMSK…): the information is in the frequency, so there is no "
                      "constellation to show; see the instantaneous frequency.")
     else:
         notes.append("No symbol-rate line in |x|^2 (analog, OFDM, noise-like or too weak): no constellation.")
+    if not found:
+        notes[:] = [f"No reliable signal here: nothing in the requested {width_hz / 1e3:.1f} kHz stands "
+                    f"{FOUND_SNR_DB:.0f} dB over the noise ({10 * np.log10(noise):.1f} dBFS/Hz), and no clear bursts. "
+                    f"A signal weaker than about {10 * np.log10(noise * max(width_hz, 1.0)) + FOUND_SNR_DB:.1f} dBFS "
+                    "(in that width) would be missed. No measurements or modulation hints are given. "
+                    "For a short transmission, use Arm capture."]
+        levels, am_depth, am_audio = [], None, None
+    # Hints: interpretations that may be wrong, each with what it rests on
+    hints = []
+    width_warning = None
+    if found and too_narrow:
+        width_warning = (f"The signal is wider than the {width_hz / 1e3:g} kHz you chose (it fills at least "
+                         f"{obw / 1e3:.0f} kHz of what was analysed): only a slice of it was measured. "
+                         "Choose a wider width; until then bandwidths are lower bounds and no modulation hint is given.")
+        notes.insert(0, width_warning)
+    if found and not too_narrow:
+        if ook:
+            hints.append({"name": "Keying", "value": "on/off (OOK/ASK-like)",
+                          "basis": f"bursts of a carrier ({100 * carrier:.0f} % of the power in one line)"})
+        elif am_depth is not None:
+            hints.append({"name": "Keying", "value": "AM-like",
+                          "basis": f"steady carrier, envelope swing {100 * am_depth:.0f} %"})
+        elif const_env:
+            hints.append({"name": "Keying", "value": "constant envelope (FM/FSK/GMSK)",
+                          "basis": f"|x| varies < {100 * CONST_ENV_CV:.0f} % (std/mean)"})
+        if len(levels) > 1:
+            hints.append({"name": "Frequency levels", "value": f"{len(levels)} (FSK-like)",
+                          "basis": "clusters of the instantaneous frequency while on"})
+        if rs:
+            hints.append({"name": "Symbol rate", "value": f"{rs:.1f} Bd",
+                          "basis": f"|x|^2 line {line_db:.0f} dB over its surroundings (needs > {SYMBOL_LINE_DB:.0f})"})
+        if order:
+            hints.append({"name": "Phase states", "value": f"{order} ({'QPSK' if order == 4 else 'BPSK'}-like)",
+                          "basis": f"the {order}th-power line is {sharp:.1f}x sharper than the other order's"
+                                   + (" (weak preference)" if sharp < 2 else "")})
     # views for the dashboard (downsampled)
     t = np.arange(len(y)) / fsc
     nseg = 128
@@ -301,8 +490,7 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
                                         noverlap=0, mode="psd")
     sxx = np.fft.fftshift(sxx, axes=0)
     cols = sxx[:, :: max(1, sxx.shape[1] // nseg)][:, :nseg]
-    first_on = int(np.argmax(on)) if on.any() else 0
-    seg = slice(first_on, first_on + min(len(y), MAX_POINTS))      # raw I/Q from the first burst on
+    series = {"fs": fsc, "env": env, "yb": yb, "inst": inst, "on_db": round(10 * np.log10(noise_power) + ON_DB, 2)}
     views = {
         "spectrum": {"f_hz": _thin(f + offset_hz + f_tuned_hz, 512).tolist(),
                      "db": _thin(10 * np.log10(p + 1e-30), 512).round(2).tolist(),
@@ -310,19 +498,20 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
         "spectrogram": {"db": np.round(10 * np.log10(cols.T + 1e-30), 1).tolist(),
                         "f_lo_hz": float(fspec.min() + offset_hz + f_tuned_hz), "f_hi_hz": float(fspec.max() + offset_hz + f_tuned_hz),
                         "t_s": float(t[-1])},
-        "envelope": {"t_ms": _thin(t * 1e3).round(3).tolist(), "db": _thin(10 * np.log10(env + 1e-30)).round(2).tolist(),
-                     "on_db": round(10 * np.log10(noise_power) + ON_DB, 2)},
-        "iq": {"t_ms": (t[seg] * 1e3).round(4).tolist(), "i": y[seg].real.round(5).tolist(), "q": y[seg].imag.round(5).tolist()},
-        "inst_freq": {"t_ms": _thin(t[:-1] * 1e3).round(3).tolist(), "hz": _thin(inst).round(1).tolist()},
+        "time": time_views(series),
         "constellation": None if const is None else {"i": _thin(const.real).round(3).tolist(), "q": _thin(const.imag).round(3).tolist()},
     }
+    if not found:
+        bursts, centre = Bursts(False, 0, 0.0), 0.0
     r = Inspection(f_center_hz=float(f_tuned_hz + offset_hz + centre), offset_hz=float(centre),
-                      obw_hz=round(obw, 1), bw26_hz=round(bw26, 1),
-                      power_dbfs=round(float(10 * np.log10(sig_power + 1e-30)), 1),
-                      noise_dbfs_hz=round(float(10 * np.log10(noise)), 1), snr_db=round(float(snr), 1),
+                      obw_hz=round(obw, 1) if found else None, bw26_hz=round(bw26, 1) if found else None,
+                      power_dbfs=round(float(10 * np.log10(sig_power + 1e-30)), 1) if found else None,
+                      noise_dbfs_hz=round(float(10 * np.log10(noise)), 1), snr_db=round(float(snr), 1) if np.isfinite(snr) else None,
                       fs_channel_hz=fsc, duration_s=round(len(y) / fsc, 3), bursts=bursts, fsk_levels_hz=levels,
                       symbol_rate_hz=None if rs is None else round(rs, 1), constellation_order=order,
-                      notes=notes, views=views)
+                      notes=notes, views=views, carrier_fraction=round(carrier, 3),
+                      am_depth=am_depth, am_audio_hz=am_audio, signal_found=found, hints=hints, width_warning=width_warning,
+                      symbol_line_db=None if line_db is None else round(line_db, 1))
     # The channel I/Q (centred on the requested frequency) is kept for saving, not in to_dict
-    r.channel, r.channel_center_hz = y, f_tuned_hz + offset_hz
+    r.channel, r.channel_center_hz, r.series = y, f_tuned_hz + offset_hz, series
     return r

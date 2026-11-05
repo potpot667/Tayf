@@ -43,6 +43,24 @@ def default_signals(scene: Scene) -> list[dict]:
     ]
 
 
+def am_scene() -> tuple[Scene, list[dict]]:
+    """Airband-like AM test: a carrier at 120.700 MHz, one 1 kHz audio tone, 60 %
+    modulation depth, 5 s. The span is tuned 200 kHz below the carrier, as Tayf's
+    offset tuning would do live, so the carrier is away from the DC spike."""
+    scene = Scene(sample_rate_hz=2e6, center_freq_hz=120.5e6, duration_s=5.0, noise_dbfs=-30.0, seed=2)
+    return scene, [{"label": "AM", "offset_hz": 200e3, "power_dbfs": -40.0, "bw_hz": 2e3,
+                    "audio_hz": 1e3, "depth": 0.6}]
+
+
+def am_truth(sig: dict) -> dict:
+    """What an ideal measurement of an AM signal (one audio tone) gives.
+    Power: carrier P plus two sidebands of P (m/2)^2 each -> P (1 + m^2 / 2)."""
+    m, p = sig["depth"], sig["power_dbfs"]
+    return {"carrier_dbfs": p, "total_dbfs": p + 10 * np.log10(1 + m ** 2 / 2),
+            "sideband_dbc": 20 * np.log10(m / 2), "occupied_bw_hz": 2 * sig["audio_hz"],
+            "depth": m, "audio_hz": sig["audio_hz"]}
+
+
 def generate(scene: Scene, signals: list[dict], chunk_s: float = 0.25):
     """Yield complex64 chunks of the scene, keeping every signal phase-continuous."""
     rng = np.random.default_rng(scene.seed)
@@ -70,6 +88,9 @@ def generate(scene: Scene, signals: list[dict], chunk_s: float = 0.25):
                 phase = fm_phase + np.cumsum(inst)
                 fm_phase = phase[-1]
                 x += a * carrier * np.exp(1j * phase)
+            elif sig["label"] == "AM":
+                # power_dbfs is the carrier's power; the envelope swings by +-depth
+                x += a * carrier * (1 + sig["depth"] * np.sin(2 * np.pi * sig["audio_hz"] * t))
             elif sig["label"] == "OOK":
                 in_burst = (t % sig["period_s"]) < sig["burst_s"]
                 bit = ook_bits[(t * sig["bit_rate"]).astype(int) % len(ook_bits)]
@@ -88,7 +109,8 @@ def annotations(scene: Scene, signals: list[dict]) -> list[dict]:
             "core:freq_lower_edge": fc + sig["offset_hz"] - half,
             "core:freq_upper_edge": fc + sig["offset_hz"] + half,
             "core:label": sig["label"],
-            "core:comment": f"truth: {sig['power_dbfs']} dBFS",
+            "core:comment": f"truth: {sig['power_dbfs']} dBFS" + (
+                f" carrier, {sig['depth']:.0%} depth, {sig['audio_hz']:.0f} Hz tone" if sig["label"] == "AM" else ""),
             "core:generator": "tayf.synth",
         })
     return out
@@ -101,4 +123,12 @@ def write_scene(path: str | Path, scene: Scene | None = None, datatype: str = "c
                                 hardware="synthetic")
     return write_recording(path, generate(scene, signals), settings, datatype, utc_now(),
                            description="Synthetic scene: tone, WBFM, OOK bursts in noise",
+                           annotations=annotations(scene, signals))
+
+
+def write_am(path: str | Path, datatype: str = "ci8") -> Path:
+    scene, signals = am_scene()
+    settings = ReceiverSettings(scene.center_freq_hz, scene.sample_rate_hz, hardware="synthetic")
+    return write_recording(path, generate(scene, signals), settings, datatype, utc_now(),
+                           description="Synthetic AM: 120.700 MHz carrier, 1 kHz tone, 60 % depth, in noise",
                            annotations=annotations(scene, signals))

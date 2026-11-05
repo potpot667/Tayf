@@ -73,7 +73,9 @@ function plotBox(cv) {
 }
 function dbRange() {
   const lo = parseFloat($("db-min").value), hi = parseFloat($("db-max").value);
-  return [isNaN(lo) ? S.auto.lo : lo, isNaN(hi) ? S.auto.hi : hi];
+  const r = [isNaN(lo) ? S.auto.lo : lo, isNaN(hi) ? S.auto.hi : hi];
+  syncDbSliders(r);
+  return r;
 }
 function spanOf(frame) {
   const n = frame.power.length;
@@ -116,6 +118,7 @@ function showZoom() {
   const z = S.zoom ? (bHi - bLo) / Math.min(S.zoom.w, bHi - bLo) : 1;
   $("ro-zoom").textContent = S.zoom ? `${z.toFixed(1)}× (view ${fmtHz(S.zoom.w, 1)})` : "full span";
   $("btn-zoom-reset").disabled = !S.zoom;
+  syncZoomSlider();
   $("btn-zoom").classList.toggle("hidden", !(S.zoom && S.status?.mode === "scan"));
 }
 // Frequency labels need more digits the closer you zoom.
@@ -251,6 +254,21 @@ function drawSpectrum() {
   if (S.cursorHz != null) {
     ctx.strokeStyle = css.getPropertyValue("--accent"); ctx.lineWidth = 1;
     const x = xOf(S.cursorHz); ctx.beginPath(); ctx.moveTo(x, b.y); ctx.lineTo(x, b.y + b.h); ctx.stroke();
+  }
+  // The Signal Inspector's target (orange while armed)
+  const it = S.status?.mode !== "scan" && inspTarget();
+  if (S.previewing && S.hoverSel && S.status?.mode !== "scan") {     // what a click would select
+    const h = S.hoverSel, x0 = xOf(h.hz - h.bw / 2), x1 = Math.max(xOf(h.hz + h.bw / 2), x0 + 2 * b.r);
+    ctx.fillStyle = "rgba(45,212,191,0.10)"; ctx.fillRect(x0, b.y, x1 - x0, b.h);
+  }
+  if (it) {
+    const x0 = xOf(it.f_hz - it.bw_hz / 2), x1 = Math.max(xOf(it.f_hz + it.bw_hz / 2), x0 + 2 * b.r);
+    const col = S.armed ? "255,138,92" : "255,196,77";
+    ctx.fillStyle = `rgba(${col},0.10)`; ctx.fillRect(x0, b.y, x1 - x0, b.h);
+    ctx.strokeStyle = `rgba(${col},0.9)`; ctx.lineWidth = 1 * b.r; ctx.setLineDash([2 * b.r, 2 * b.r]);
+    ctx.strokeRect(x0, b.y, x1 - x0, b.h); ctx.setLineDash([]);
+    ctx.fillStyle = `rgb(${col})`; ctx.textAlign = "left";
+    ctx.fillText(S.armed ? "armed" : "selected", x1 + 3 * b.r, b.y + 12 * b.r);
   }
   // Live: the frequency you tuned to (the LO sits offset_hz away from it)
   if (S.status?.mode === "live") {
@@ -444,7 +462,7 @@ function onFrame(buf) {
 
   $("ro-time").textContent = frame.offset.toFixed(3) + " s";
   $("ro-rbw").textContent = fmtHz(frame.rbw, 1);
-  $("ro-floor").textContent = `${floor.toFixed(1)} dBFS/bin  (${(floor - 10 * Math.log10(frame.rbw)).toFixed(1)} dBFS/Hz)`;
+  $("ro-floor").textContent = `${floor.toFixed(1)} dB/bin · ${(floor - 10 * Math.log10(frame.rbw)).toFixed(1)} /Hz`;
   if (S.status?.playing) pushWaterfallRow(frame);
   scheduleDraw();
 }
@@ -518,6 +536,9 @@ function setStatus(st) {
   const badge = $("session-badge");
   badge.textContent = st.active ? `Session ${st.session_id}: ${st.mode}` : "No session";
   badge.classList.toggle("on", !!st.active);
+  $("session-badge2").textContent = st.active ? st.mode : "";
+  if (st.active && st.mode !== "scan" && !$("insp-f").value) setInspTarget(st.mode === "live" ? st.tuned_hz : st.center_freq_hz, null, false);
+  $("gain-total").textContent = st.active && st.gains && st.mode !== "recording" ? `${st.gains.total_db} dB total` : "";
   if (!st.active) return;
   const live = st.mode === "live", scan = st.mode === "scan";
   $("analysis").classList.toggle("mode-live", live);
@@ -538,19 +559,19 @@ function setStatus(st) {
     showScan(st);
   } else if (live) {
     $("btn-live-back").classList.toggle("hidden", !S.lastScan);
-    if (st.session_id !== prevId) $("check-panel").classList.add("hidden");
+    if (st.session_id !== prevId) $("check-panel").innerHTML = '<p class="muted">Press <b>Receiver Check</b> in the Gain section.</p>';
     $("btn-check").disabled = !!st.checking || !!st.recording;
     if (document.activeElement !== $("in-freq") && !S.pending) $("in-freq").value = (st.tuned_hz / 1e6).toFixed(4);
     $("sel-rate").value = String(st.sample_rate_hz);
     $("chk-amp").checked = st.gains.amp;
-    $("sel-lna").value = String(st.gains.lna_db);
+    $("sel-lna").value = String(st.gains.lna_db); $("lna-val").textContent = st.gains.lna_db;
     $("rng-vga").value = st.gains.vga_db; $("vga-val").textContent = st.gains.vga_db;
     $("chk-offset").checked = st.offset_tuning;
     $("chk-agc").checked = st.agc.on;
     $("agc-info").textContent = st.agc.on ? (st.agc.changes ? `${st.agc.changes} change${st.agc.changes > 1 ? "s" : ""}, last: ${st.agc.last}` : "watching the level") : "";
     $("sel-antenna").value = st.antenna_id || "";
     $("ro-tuned").textContent = fmtHz(st.tuned_hz, 4);
-    $("ro-lo").textContent = st.offset_hz ? `${fmtHz(st.center_freq_hz, 4)} (offset +${fmtHz(st.offset_hz, 0)})` : fmtHz(st.center_freq_hz, 4);
+    $("ro-lo").textContent = st.offset_hz ? `${fmtHz(st.center_freq_hz, 4)} (+${fmtHz(st.offset_hz, 0)})` : fmtHz(st.center_freq_hz, 4);
     $("ro-ovf").textContent = st.overflows;
     $("ro-ovf").classList.toggle("warn", st.overflows > 0);
     $("an-info").textContent = `${fmtRate(st.sample_rate_hz)} · total gain ${st.gains.total_db} dB`;
@@ -574,8 +595,8 @@ function showScan(st) {
   $("scan-preset").value = st.preset_id || "";
   $("scan-bin").value = String(st.bin_hz);
   $("scan-amp").checked = st.gains.amp;
-  $("scan-lna").value = String(st.gains.lna_db);
-  $("scan-vga").value = String(st.gains.vga_db);
+  $("scan-lna").value = String(st.gains.lna_db); $("scan-lna-val").textContent = st.gains.lna_db;
+  $("scan-vga").value = String(st.gains.vga_db); $("scan-vga-val").textContent = st.gains.vga_db;
   $("scan-ant").value = st.antenna_id || "";
   $("ro-range").textContent = `${fmtHz(st.f_lo_hz, 1)} – ${fmtHz(st.f_hi_hz, 1)}`;
   $("ro-sweeps").textContent = `${st.sweeps} (${st.sweep_rate.toFixed(1)} per s)` + (st.error ? ` · stopped: ${st.error}` : "");
@@ -588,7 +609,7 @@ function scanAntennaWarning(antennaId, lo, hi) {
   const a = S.antennas.find((x) => x.id === antennaId);
   if (!a) return "No antenna selected";
   if (lo >= a.freq_min_hz && hi <= a.freq_max_hz) return "";
-  return `${a.name} is rated ${fmtHz(a.freq_min_hz, 1)} – ${fmtHz(a.freq_max_hz, 1)}: part of this range is outside it`;
+  return `Partly outside antenna range (${fmtHz(a.freq_min_hz, 0)} – ${fmtHz(a.freq_max_hz, 0)})`;
 }
 function presetNote(band) {
   if (!band) return "";
@@ -628,7 +649,7 @@ function showRecording(st) {
 function antennaWarning(antennaId, hz) {
   const a = S.antennas.find((x) => x.id === antennaId);
   if (!a) return "No antenna selected";
-  if (hz < a.freq_min_hz || hz > a.freq_max_hz) return `${a.name} covers ${fmtHz(a.freq_min_hz, 1)} – ${fmtHz(a.freq_max_hz, 1)}: outside its range`;
+  if (hz < a.freq_min_hz || hz > a.freq_max_hz) return `Outside antenna range (${fmtHz(a.freq_min_hz, 0)} – ${fmtHz(a.freq_max_hz, 0)})`;
   return "";
 }
 
@@ -677,6 +698,9 @@ $("sel-rate").onchange = (e) => control({ sample_rate_hz: parseFloat(e.target.va
 $("chk-amp").onchange = (e) => control({ amp: e.target.checked });
 $("sel-lna").onchange = (e) => control({ lna_db: parseInt(e.target.value) });
 $("rng-vga").oninput = (e) => { $("vga-val").textContent = e.target.value; };
+$("sel-lna").oninput = (e) => { $("lna-val").textContent = e.target.value; };
+$("scan-lna").oninput = (e) => { $("scan-lna-val").textContent = e.target.value; };
+$("scan-vga").oninput = (e) => { $("scan-vga-val").textContent = e.target.value; };
 $("rng-vga").onchange = (e) => control({ vga_db: parseInt(e.target.value) });
 $("chk-offset").onchange = (e) => control({ offset_tuning: e.target.checked });
 $("chk-agc").onchange = (e) => control({ agc: e.target.checked });
@@ -748,13 +772,18 @@ window.addEventListener("mouseup", (e) => {
   if (!d) return;
   d.cv.classList.remove("dragging");
   S.drag = null;
+  if (!d.moved && S.status?.mode !== "scan") {          // a click selects the frequency
+    selectAt(hzAtMouse(d.cv, e));
+    S.pickMode = false; $("insp-pick").classList.remove("active");
+    S.pending = null;
+    return;
+  }
   if (S.status?.mode === "scan") {
     if (!d.moved) setSelection({ hz: snapToPeak(hzAtMouse(d.cv, e)) });
     return;
   }
   if (d.start == null) return;                        // recordings: drag only pans
-  if (!d.moved) setPending(hzAtMouse(d.cv, e));       // a click: tune to that frequency
-  sendPending(true);
+  sendPending(true);                                  // live: a drag tuned
 });
 $("btn-zoom-reset").onclick = () => { S.zoom = null; showZoom(); scheduleDraw(); };
 for (const id of ["db-min", "db-max", "chk-truth"]) $(id).oninput = scheduleDraw;
@@ -771,11 +800,16 @@ for (const id of ["cv-spectrum", "cv-waterfall"]) {
     if (!S.frame || S.drag) return;
     const hz = hzAtMouse(cv, e), i = Math.round((hz - S.frame.f0) / S.frame.df);
     S.cursorHz = hz;
+    previewAt(hz);
     const p = S.frame.power[i];
     $("ro-cursor").textContent = fmtHz(hz, 4) + (p === undefined ? "" : `, ${p.toFixed(1)} dBFS`);
     scheduleDraw();
   };
-  cv.onmouseleave = () => { S.cursorHz = null; scheduleDraw(); };
+  cv.onmouseleave = () => { S.cursorHz = null; endPreview(); scheduleDraw(); };
+  cv.addEventListener("dblclick", (e) => {                       // live: double-click tunes
+    if (S.status?.mode !== "live" || !S.frame) return;
+    setPending(hzAtMouse(cv, e)); sendPending(true);
+  });
 }
 window.addEventListener("resize", scheduleDraw);            // the waterfall redraws from its rows
 
@@ -854,7 +888,8 @@ $("chk-bands").onchange = $("chk-spurs").onchange = scheduleDraw;
 function showView(name) {
   $("home").classList.toggle("hidden", name !== "home");
   $("analysis").classList.toggle("hidden", name !== "analysis");
-  if (name === "analysis") { S.auto.init = false; S.zoom = null; S.smooth = null; S.det = null; S.selTrack = null; $("inspector").classList.add("hidden"); resetWaterfall(); showZoom(); showCandidates(true); scheduleDraw(); }
+  document.body.classList.toggle("in-analysis", name === "analysis");
+  if (name === "analysis") { S.auto.init = false; S.zoom = null; S.smooth = null; S.det = null; S.selTrack = null; S.inspection = null; showTab("signals"); $("dock").classList.add("collapsed"); $("insp-f").value = ""; resetWaterfall(); showZoom(); showCandidates(true); scheduleDraw(); }
 }
 async function openLive(body) {
   setStatus(await api("/api/session/live", { method: "POST", body }));
@@ -919,11 +954,11 @@ async function adviseAntenna() {
   const mhz = parseFloat(document.querySelector("#live-form [name=center_mhz]").value);
   if (isNaN(mhz)) return;
   const fits = await api(`/api/antennas?freq_hz=${mhz * 1e6}`);
-  $("ant-advice").textContent = fits.length
-    ? `Antennas covering ${mhz} MHz: ${fits.map((a) => a.name).join(", ")}.`
-    : `None of your antennas is rated for ${mhz} MHz.`;
-  const sel = $("live-antenna");
-  if (fits.length && !fits.some((a) => a.id === sel.value)) sel.value = fits[0].id;
+  const sel = $("live-antenna"), ok = fits.some((a) => a.id === sel.value);
+  $("ant-advice").innerHTML = ok ? "" : fits.length
+    ? `<span class="alert-chip">${sel.value ? `Selected antenna is not rated for ${mhz} MHz` : "No antenna selected"}</span> <button type="button" class="mini-btn" id="ant-use">Use ${esc(fits[0].name)}</button>`
+    : `<span class="alert-chip">None of your antennas is rated for ${mhz} MHz (you can still go live)</span>`;
+  if ($("ant-use")) $("ant-use").onclick = () => { sel.value = fits[0].id; adviseAntenna(); };
 }
 document.querySelector("#live-form [name=center_mhz]").addEventListener("change", adviseAntenna);
 $("live-form").onsubmit = async (e) => {
@@ -954,6 +989,8 @@ function showCandidates(force = false) {
   const tr = S.det?.tracks || [], on = S.det?.on;
   $("cand-empty").classList.toggle("hidden", tr.length > 0);
   $("cand-empty").textContent = on ? "No signals yet." : "Detection is off.";
+  $("tab-sig-n").textContent = on && tr.length ? tr.length : "";
+  showSigMini();
   $("cand-info").textContent = on ? `${tr.length} now · ${S.det.closed} finished this session · detector ${S.det.cost_ms} ms/frame` : "";
   $("cand-table").querySelector("tbody").innerHTML = tr.map((t) => `
     <tr data-track="${t.id}" class="${t.present ? "" : "gone"}${t.spur ? " spur" : ""}${t.id === S.selTrack ? " sel" : ""}">
@@ -992,7 +1029,7 @@ function smallPlot(cv, xs, series, opt = {}) {
   for (const h of opt.hlines || []) { lo = Math.min(lo, h); hi = Math.max(hi, h); }
   if (!(hi > lo)) { hi = lo + 1; lo -= 1; }
   const pad = (hi - lo) * 0.05; lo -= pad; hi += pad;
-  const x0 = xs[0], x1 = xs[xs.length - 1] === x0 ? x0 + 1 : xs[xs.length - 1];
+  const x0 = opt.xr ? opt.xr[0] : xs[0], xe = opt.xr ? opt.xr[1] : xs[xs.length - 1], x1 = xe === x0 ? x0 + 1 : xe;
   const X = (x) => b.x + b.w * (x - x0) / (x1 - x0), Y = (v) => b.y + b.h * (1 - (v - lo) / (hi - lo));
   ctx.strokeStyle = "#262c35"; ctx.fillStyle = "#8b94a1"; ctx.font = `${10 * r}px system-ui`; ctx.lineWidth = 1;
   for (let i = 0; i <= 4; i++) {
@@ -1064,48 +1101,244 @@ function smallScatter(cv, xs, ys, note) {
 const fmtMs = (v) => v >= 1000 ? (v / 1000).toFixed(2) + " s" : v.toFixed(v < 10 ? 2 : 1) + " ms";
 function showInspection(r) {
   S.inspection = r;
-  $("inspector").classList.remove("hidden");
-  const b = r.bursts;
-  $("insp-title").textContent = `Signal Inspector · ${r.track_id ? "#" + r.track_id + " · " : ""}${fmtHz(r.f_center_hz, 4)}`;
-  $("insp-msg").textContent = `${r.mode === "live" ? "Captured live" : "From the recording"} at ${new Date(r.time).toLocaleTimeString([], { hour12: false })}: ` +
-    `${r.duration_s} s, channel ${fmtHz(r.fs_channel_hz, 1)} wide.`;
-  const m = [
-    ["Centre frequency", fmtHz(r.f_center_hz, 5), "Power-weighted centre of the signal's spectrum."],
-    ["Offset", `${r.offset_hz >= 0 ? "+" : ""}${fmtHz(r.offset_hz, 2)}`, "Centre minus the frequency the detector reported."],
-    ["Occupied bandwidth (99 %)", fmtHz(r.obw_hz, 1), "Width holding 99 % of the signal's power (ITU definition)."],
-    ["−26 dB bandwidth", fmtHz(r.bw26_hz, 1), "Width where the spectrum is within 26 dB of its peak (emission bandwidth)."],
-    ["Power", `${r.power_dbfs.toFixed(1)} dBFS`, "Signal power in the channel, noise removed. dBFS is relative to the ADC's full scale (dBm needs calibration)."],
-    ["SNR", `${r.snr_db.toFixed(1)} dB`, "Signal power over the noise in its occupied bandwidth."],
-    ["Noise density", `${r.noise_dbfs_hz.toFixed(1)} dBFS/Hz`, "Noise around the signal, per Hz."],
-    ["Activity", b.continuous ? "continuous" : `${b.count} burst${b.count === 1 ? "" : "s"}, ${(100 * b.duty).toFixed(0)} % on`, "Continuous, or bursts found on the envelope."],
-  ];
-  if (!b.continuous) {
-    if (b.length_ms.median != null) m.push(["Burst length", `${fmtMs(b.length_ms.median)} (${fmtMs(b.length_ms.min)} – ${fmtMs(b.length_ms.max)})`, "Median (min – max) of complete bursts, edges at half power."]);
-    if (b.gap_ms.median != null) m.push(["Gap", `${fmtMs(b.gap_ms.median)} (${fmtMs(b.gap_ms.min)} – ${fmtMs(b.gap_ms.max)})`, "Median (min – max) of the silences between bursts."]);
-    if (b.period_ms != null) m.push(["Repeat period", fmtMs(b.period_ms), "Median time from one burst's start to the next."]);
-    if (b.on_power_dbfs != null) m.push(["Power while on", `${b.on_power_dbfs.toFixed(1)} dBFS`, "Power during the bursts; the Power above averages over the gaps too."]);
-    if (b.packets > 1) m.push(["Packets", `${b.packets}` + (b.packet_ms.median != null ? `, ${fmtMs(b.packet_ms.max)} long` : "") +
-      (b.packet_period_ms ? `, every ${fmtMs(b.packet_period_ms)}` : ""), "Groups of bursts separated by long silences (e.g. a key fob's data frames). Length: the longest complete one."]);
+  openInspModal();
+  const b = r.bursts, found = r.signal_found;
+  setInspTarget(r.requested_hz, r.requested_bw_hz, false);
+  $("insp-title").textContent = `Signal Inspector · ${r.track_id ? "#" + r.track_id + " · " : ""}${fmtHz(found ? r.f_center_hz : r.requested_hz, 4)}`;
+  const t = r.trigger;
+  const trig = !t ? "" : ` Triggered capture: peak ${t.peak_db} dB over the noise (threshold ${t.threshold_db} dB), ` +
+    `${fmtMs(t.pre_ms)} kept from before the trigger` + (t.at_s != null ? `, trigger at ${t.at_s.toFixed(3)} s in the recording` : `, after waiting ${t.waited_s} s`) +
+    (t.ignored ? `; ${t.ignored} single-window spike${t.ignored === 1 ? "" : "s"} ignored` : "") + ".";
+  $("insp-msg").innerHTML = (found ? "" : '<span class="nosignal">No reliable signal. </span>') +
+    esc(`${r.mode === "live" ? "Captured live" : "From the recording"} at ${new Date(r.time).toLocaleTimeString([], { hour12: false })}: ` +
+      `${r.duration_s} s, channel ${fmtHz(r.fs_channel_hz, 1)} wide, looking at ${fmtHz(r.requested_bw_hz, 1)} around ${fmtHz(r.requested_hz, 5)}.` + trig);
+  // Measurements: what was measured directly (no interpretation)
+  const m = [];
+  if (!found) {
+    m.push(["Noise density", `${r.noise_dbfs_hz.toFixed(1)} dBFS/Hz`, "Noise around the requested frequency, per Hz."]);
+    if (r.snr_db != null) m.push(["Strongest part over noise", `${r.snr_db.toFixed(1)} dB`, `Below ${6} dB (and no clear bursts) nothing is measured.`]);
+  } else {
+    m.push(["Centre frequency", fmtHz(r.f_center_hz, 5), "Power-weighted centre of the signal's spectrum."],
+      ["Offset", `${r.offset_hz >= 0 ? "+" : ""}${fmtHz(r.offset_hz, 2)}`, "Centre minus the requested frequency."],
+      ["Occupied bandwidth (99 %)", fmtHz(r.obw_hz, 1), "Width holding 99 % of the signal's power (ITU definition)."],
+      ["−26 dB bandwidth", fmtHz(r.bw26_hz, 1), "Width where the spectrum is within 26 dB of its peak (emission bandwidth)."],
+      ["Power", `${r.power_dbfs.toFixed(1)} dBFS`, "Signal power in the channel, noise removed, averaged over the whole capture (gaps included). dBm needs calibration."],
+      ["SNR", `${r.snr_db.toFixed(1)} dB`, "Signal power over the noise in its occupied bandwidth."],
+      ["Noise density", `${r.noise_dbfs_hz.toFixed(1)} dBFS/Hz`, "Noise around the signal, per Hz."],
+      ["Activity", b.continuous ? "continuous" : `${b.count} pulse${b.count === 1 ? "" : "s"}, ${(100 * b.duty).toFixed(0)} % on`,
+        "Continuous, or on/off pulses found on the envelope of the signal's own band (edges at half power)."]);
+    if (!b.continuous) {
+      if (b.length_ms.median != null) m.push(["Pulse length", `${fmtMs(b.length_ms.median)} (${fmtMs(b.length_ms.min)} – ${fmtMs(b.length_ms.max)})`, "Median (min – max) of complete pulses. Two clear widths suggest PWM bits."]);
+      if (b.gap_ms.median != null) m.push(["Gap", `${fmtMs(b.gap_ms.median)} (${fmtMs(b.gap_ms.min)} – ${fmtMs(b.gap_ms.max)})`, "Median (min – max) of the silences between pulses (the max is usually the gap between frames)."]);
+      if (b.period_ms != null) m.push(["Pulse period", fmtMs(b.period_ms), "Median time from one pulse's start to the next (≈ one bit for PWM/Manchester)."]);
+      if (b.on_power_dbfs != null) m.push(["Power while on", `${b.on_power_dbfs.toFixed(1)} dBFS`, "Power during the pulses only."]);
+      if (b.packets > 0) {
+        m.push(["Frames", `${b.frames_complete} complete` + (b.frames_partial ? ` + ${b.frames_partial} cut by the capture` : "") +
+          (b.stray_pulses ? ` · ${b.stray_pulses} stray pulse${b.stray_pulses === 1 ? "" : "s"}` : ""),
+          "Groups of pulses separated by silences much longer than the gaps inside them (a key fob repeats its code frame while the button is held). Frames that touch the capture's start or end may be cut and are not measured; isolated pulses between frames are noise spikes."]);
+        if (b.packet_ms.median != null) m.push(["Frame length", `${fmtMs(b.packet_ms.median)}` + (b.packet_ms.max - b.packet_ms.min > 1 ? ` (${fmtMs(b.packet_ms.min)} – ${fmtMs(b.packet_ms.max)})` : ""), "Complete frames only: first pulse start to last pulse end."]);
+        if (b.packet_period_ms != null) m.push(["Frame period", fmtMs(b.packet_period_ms), "Start to start of frames whose start was captured."]);
+        if (b.pulses_per_frame != null) m.push(["Pulses per frame", `${b.pulses_per_frame}`, "Median over complete frames."]);
+      }
+    }
+    m.push(["Carrier", `${(100 * r.carrier_fraction).toFixed(0)} % of the power`, "Share of the signal's power in its strongest single line. AM, OOK/ASK and narrow FM have a carrier; PSK/QAM and wide FM have little or none."]);
+    if (r.am_depth != null) m.push(["AM depth", `${(100 * r.am_depth).toFixed(0)} %` + (r.am_audio_hz ? ` at ${fmtHz(r.am_audio_hz, 0)}` : ""),
+      "How far the envelope swings around the carrier (sine-equivalent peak, noise removed), and the audio tone if one dominates."]);
+    if (r.fsk_levels_hz.length > 1) m.push(["Frequency levels", r.fsk_levels_hz.map((v) => `${v >= 0 ? "+" : ""}${fmtHz(v, 1)}`).join(", "), "Clusters of the instantaneous frequency while on."]);
   }
-  if (r.fsk_levels_hz.length > 1) m.push(["Frequency levels", r.fsk_levels_hz.map((v) => `${v >= 0 ? "+" : ""}${fmtHz(v, 1)}`).join(", "), "Clusters of the instantaneous frequency while on: 2 or more suggest FSK."]);
-  m.push(["Symbol rate", r.symbol_rate_hz ? fmtHz(r.symbol_rate_hz, 2).replace("Hz", "Bd") : "none found", "From the spectral line of |x|² (linear digital modulations only)."]);
-  if (r.constellation_order) m.push(["Phase states (hint)", r.constellation_order === 4 ? "4 (QPSK-like)" : "2 (BPSK-like)", "Which M-th power gives the sharpest line. A hint only; the classifier (Phase 4) decides."]);
   $("insp-metrics").innerHTML = m.map(([k, v, tip]) => `<div data-tip="${esc(tip)}"><span>${k}</span><b>${esc(v)}</b></div>`).join("");
+  // Hints: interpretations that can be wrong, each with what it rests on
+  $("insp-hints").innerHTML = !found ? "" : r.width_warning ? `<div class="alert-chip wrap">${esc(r.width_warning)}</div>` : r.hints.length
+    ? r.hints.map((h) => `<span class="hint" data-tip="A hint, not a measurement: the classifier (Phase 4) decides the modulation."><span class="tag">hint</span><b>${esc(h.name)}: ${esc(h.value)}</b><span class="basis">${esc(h.basis)}</span></span>`).join("")
+    : '<span class="muted">No modulation hint (no symbol-rate line, no clear keying pattern).</span>';
   $("insp-notes").textContent = r.notes.join(" ");
   showHistory(r);
-  const v = r.views, fc = r.f_center_hz;
-  smallPlot($("iv-spec"), v.spectrum.f_hz, [{ y: v.spectrum.db }], { hlines: [v.spectrum.noise_db], xfmt: (x) => ((x - fc) / 1e3).toFixed(0) + "k",
-    shade: [fc - r.obw_hz / 2, fc + r.obw_hz / 2], label: "dBFS/Hz vs offset" });
-  smallImage($("iv-sgram"), v.spectrogram.db, { flo: v.spectrogram.f_lo_hz, fhi: v.spectrogram.f_hi_hz, t: v.spectrogram.t_s });
-  smallPlot($("iv-env"), v.envelope.t_ms, [{ y: v.envelope.db }], { hlines: [v.envelope.on_db], xfmt: fmtMs, label: "dBFS" });
-  smallPlot($("iv-iq"), v.iq.t_ms, [{ y: v.iq.i }, { y: v.iq.q, color: "#4fb3ff" }], { xfmt: (x) => x.toFixed(2) + " ms", yfmt: (y) => y.toFixed(3) });
-  smallPlot($("iv-if"), v.inst_freq.t_ms, [{ y: v.inst_freq.hz }], { xfmt: fmtMs, yfmt: (y) => fmtHz(y, 0).replace(" ", ""), label: "Hz from centre" });
-  smallScatter($("iv-const"), v.constellation?.i, v.constellation?.q, r.notes.find((n) => n.includes("constellation")) || "No constellation.");
+  S.tz = { key: r.series_key, full: r.views.time.full_ms, t0: 0, t1: r.views.time.full_ms, req: 0 };
+  S.lastTime = r.views.time;
+  drawInspPlots();
 }
+// The plots of the open inspection, at their current size (also after expanding one)
+function drawInspPlots() {
+  const r = S.inspection;
+  if (!r) return;
+  const v = r.views, found = r.signal_found, fc = found ? r.f_center_hz : r.requested_hz;
+  smallPlot($("iv-spec"), v.spectrum.f_hz, [{ y: v.spectrum.db }], { hlines: [v.spectrum.noise_db], xfmt: (x) => ((x - fc) / 1e3).toFixed(0) + "k",
+    shade: found ? [fc - r.obw_hz / 2, fc + r.obw_hz / 2] : [r.requested_hz - r.requested_bw_hz / 2, r.requested_hz + r.requested_bw_hz / 2], label: "dBFS/Hz vs offset" });
+  smallImage($("iv-sgram"), v.spectrogram.db, { flo: v.spectrogram.f_lo_hz, fhi: v.spectrogram.f_hi_hz, t: v.spectrogram.t_s });
+  smallScatter($("iv-const"), v.constellation?.i, v.constellation?.q, r.notes.find((n) => n.includes("constellation")) || "No constellation.");
+  if (S.tz && (S.tz.t0 > 0 || S.tz.t1 < S.tz.full)) requestTime(S.tz.t0, S.tz.t1);   // keep a time zoom
+  else drawTime(S.lastTime);
+}
+
+// ---------- time zoom (Envelope, I/Q, Instantaneous frequency share one time axis) ----------
+function drawTime(tv) {
+  S.tz.t0 = tv.t0_ms; S.tz.t1 = tv.t1_ms;
+  const xr = [tv.t0_ms, tv.t1_ms], span = tv.t1_ms - tv.t0_ms;
+  const tf = (x) => span < 0.05 ? (x * 1e3).toFixed(1) + " µs" : span < 5 ? x.toFixed(3) + " ms" : fmtMs(x);
+  smallPlot($("iv-env"), tv.envelope.t_ms, [{ y: tv.envelope.db }], { hlines: [tv.envelope.on_db], xfmt: tf, label: "dBFS", xr });
+  smallPlot($("iv-iq"), tv.iq.t_ms, [{ y: tv.iq.i }, { y: tv.iq.q, color: "#4fb3ff" }], { xfmt: tf, yfmt: (y) => y.toFixed(3), xr });
+  smallPlot($("iv-if"), tv.inst_freq.t_ms, [{ y: tv.inst_freq.hz }], { xfmt: tf, yfmt: (y) => fmtHz(y, 0).replace(" ", ""), label: "Hz from centre", xr });
+  const whole = span >= tv.full_ms * 0.999;
+  $("tz-info").textContent = (whole ? `whole capture, ${fmtMs(tv.full_ms)}` : `${tf(tv.t0_ms)} – ${tf(tv.t1_ms)} of ${fmtMs(tv.full_ms)}`) +
+    (tv.decimated ? " (min/max per pixel column: no pulse is skipped)" : ` (every sample, ${tv.sample_us} µs apart)`);
+  $("tz-reset").disabled = whole;
+}
+let tzTimer = null;
+function requestTime(t0, t1) {
+  const tz = S.tz;
+  if (!tz) return;
+  const minSpan = 0.02;                                     // 20 µs (the server clamps to whole samples)
+  let w = Math.max(t1 - t0, minSpan);
+  w = Math.min(w, tz.full);
+  t0 = Math.min(Math.max(0, t0), tz.full - w);
+  tz.t0 = t0; tz.t1 = t0 + w;
+  clearTimeout(tzTimer);
+  tzTimer = setTimeout(async () => {
+    const req = ++tz.req;
+    try {
+      const tv = await api(`/api/session/inspect/view?key=${tz.key}&t0_ms=${tz.t0}&t1_ms=${tz.t1}`);
+      if (req === tz.req && S.tz === tz) drawTime(tv);
+      if (req === tz.req && S.tz === tz) S.lastTime = tv;
+    } catch (e) { $("tz-info").textContent = e.message; }
+  }, 60);
+}
+function tAtMouse(cv, e) {
+  const r = window.devicePixelRatio || 1, x = (e.clientX - cv.getBoundingClientRect().left) * r;
+  const bx = 46 * r, bw = cv.width - 52 * r;
+  return S.tz.t0 + (S.tz.t1 - S.tz.t0) * Math.min(1, Math.max(0, (x - bx) / bw));
+}
+for (const id of ["iv-env", "iv-iq", "iv-if"]) {
+  const cv = $(id);
+  cv.classList.add("tz");
+  cv.addEventListener("wheel", (e) => {
+    if (!S.tz) return;
+    e.preventDefault();
+    const t = tAtMouse(cv, e), k = Math.exp(e.deltaY * 0.0025);
+    requestTime(t - (t - S.tz.t0) * k, t + (S.tz.t1 - t) * k);
+  }, { passive: false });
+  cv.addEventListener("mousedown", (e) => {
+    if (!S.tz || e.button !== 0) return;
+    const r = window.devicePixelRatio || 1;
+    S.tzDrag = { x0: e.clientX, t0: S.tz.t0, t1: S.tz.t1, msPerPx: (S.tz.t1 - S.tz.t0) / ((cv.width - 52 * r) / r) };
+    e.preventDefault();
+  });
+  cv.addEventListener("dblclick", () => S.tz && requestTime(0, S.tz.full));
+}
+window.addEventListener("mousemove", (e) => {
+  const d = S.tzDrag;
+  if (!d) return;
+  const dt = -(e.clientX - d.x0) * d.msPerPx;
+  requestTime(d.t0 + dt, d.t1 + dt);
+});
+window.addEventListener("mouseup", () => { S.tzDrag = null; });
+$("tz-reset").onclick = () => S.tz && requestTime(0, S.tz.full);
+
+// ---------- what to inspect: frequency + bandwidth (typed, picked on the spectrum, or from a Signals row) ----------
+function setInspTarget(hz, bw, open = true) {
+  if (hz == null) return;
+  $("insp-f").value = (hz / 1e6).toFixed(6);
+  if (S.previewing) { S.lockedVal = $("insp-f").value; }
+  if (bw) {
+    const opts = [...$("insp-bw").options].map((o) => parseFloat(o.value));
+    $("insp-bw").value = String(opts.find((v) => v >= bw * 0.999) ?? opts[opts.length - 1]);
+  }
+  scheduleDraw();
+}
+function inspTarget() {
+  const f = parseFloat(S.previewing ? S.lockedVal : $("insp-f").value);
+  return isFinite(f) ? { f_hz: f * 1e6, bw_hz: parseFloat($("insp-bw").value) } : null;
+}
+// Start from the tuned frequency (or the view centre) if none is set
+function openInspector() {
+  if (!inspTarget() && S.frame) { const [a, b] = viewSpan(); setInspTarget(S.status?.mode === "live" ? S.status.tuned_hz : (a + b) / 2); }
+}
+$("insp-pick").onclick = () => { S.pickMode = !S.pickMode; $("insp-pick").classList.toggle("active", S.pickMode); };
+$("insp-f").oninput = $("insp-bw").onchange = scheduleDraw;
+$("insp-go").onclick = () => {
+  const t = inspTarget();
+  if (!t) { $("insp-msg").innerHTML = '<span class="warn">Enter a frequency (MHz), pick one on the spectrum, or use Inspect on a Signals row.</span>'; return; }
+  S.selTrack = null;
+  runInspect(t);
+};
+async function runInspect(body) {
+  if (body.track) {
+    const t = (S.det?.tracks || []).find((x) => x.id === body.track);
+    if (t) setInspTarget(t.f_center_hz, Math.max(t.bandwidth_hz, t.max_bandwidth_hz));
+  }
+  S.inspectReq = body;
+  const secs = parseFloat($("insp-secs").value);
+  startProgress(secs);
+  try {
+    const r = await api("/api/session/inspect", { method: "POST", body: { ...body, seconds: secs } });
+    stopProgress();
+    showInspection(r);
+  }
+  catch (e) {
+    stopProgress(e.message);
+    // Outside the span or at its edge: offer to tune there (live) and inspect once the radio has settled
+    const f = body.f_hz ?? (S.det?.tracks || []).find((x) => x.id === body.track)?.f_center_hz;
+    if (S.status?.mode === "live" && f && e.message.includes("tune to it first")) {
+      $("insp-progress").querySelector(".ptext").insertAdjacentHTML("beforeend", ' <button id="insp-tune" class="mini-btn">Tune there and inspect</button>');
+      $("insp-tune").onclick = async () => { tuneTo(f); await new Promise((r) => setTimeout(r, 600)); runInspect(body.track ? body : { ...body }); };
+    }
+  }
+}
+$("insp-close").onclick = () => closeInspModal();
+
+// ---------- Arm capture: wait for a burst, capture it whole, inspect it ----------
+let armTimer = null;
+$("arm-go").onclick = async () => {
+  const t = inspTarget();
+  if (!t) { $("arm-status").innerHTML = '<span class="warn">Set a frequency first (type it, Pick, or Alt+click the spectrum).</span>'; return; }
+  const num = (id) => parseFloat($(id).value);
+  try {
+    await api("/api/session/arm", { method: "POST", body: { ...t, threshold_db: num("arm-thr"), pre_ms: num("arm-pre"),
+      post_ms: num("arm-post"), max_s: num("arm-max"), timeout_s: num("arm-timeout") } });
+  } catch (e) { $("arm-status").innerHTML = `<span class="warn">${esc(e.message)}</span>`; return; }
+  $("arm-go").classList.add("active"); $("arm-go").disabled = true; $("arm-cancel").classList.remove("hidden");
+  pollArm();
+};
+$("arm-cancel").onclick = async () => { try { await api("/api/session/arm", { method: "DELETE" }); } catch (e) { /* session gone */ } };
+async function pollArm() {
+  clearTimeout(armTimer);
+  let st;
+  try { st = await api("/api/session/arm"); } catch (e) { st = { state: "error", error: e.message }; }
+  S.armed = ["learning", "armed", "capturing", "measuring"].includes(st.state) ? st : null;
+  showArm(st);
+  scheduleDraw();
+  if (S.armed) { armTimer = setTimeout(pollArm, 250); return; }
+  $("arm-go").classList.remove("active"); $("arm-go").disabled = false; $("arm-cancel").classList.add("hidden");
+  if (st.state === "done" && st.result) showInspection(st.result);
+}
+function showArm(st) {
+  const el = $("arm-status");
+  const where = st.f_hz ? `${fmtHz(st.f_hz, 5)} ± ${fmtHz(st.bw_hz / 2, 1)}` : "";
+  const lvl = st.level_db == null ? "" : (() => {
+    const top = st.threshold_db + 20, w = (v) => Math.max(0, Math.min(100, 100 * v / top));
+    return `<span class="lvl" data-tip="Level in the band over its noise (blue) and the trigger threshold (orange)."><i style="width:${w(st.level_db)}%"></i><s style="left:${w(st.threshold_db)}%"></s></span>` +
+      `${st.level_db.toFixed(1)} dB (trigger at ${st.threshold_db} dB)`;
+  })();
+  const more = [st.ignored ? `${st.ignored} spike${st.ignored === 1 ? "" : "s"} ignored` : "",
+    st.searched_s != null ? `${st.searched_s} s of the recording searched` : st.state === "learning" || st.state === "armed" ? `${st.elapsed_s} / ${st.timeout_s} s` : ""].filter(Boolean).join(" · ");
+  const text = {
+    learning: `Measuring the noise at ${where}…`,
+    armed: st.busy ? `Armed at ${where}: a transmission is already on; waiting for it to pause, so the capture starts at the beginning of a burst.`
+      : `Armed at ${where}: waiting for a burst.`,
+    capturing: `Triggered: capturing until ${$("arm-post").value} ms of quiet (peak ${st.peak_db} dB)…`,
+    measuring: "Captured: measuring…",
+    done: "Captured and inspected (below).",
+    timeout: st.error || `Nothing at ${where} within ${st.timeout_s} s.`,
+    cancelled: "Cancelled.",
+    error: st.error || "Error.",
+    idle: "",
+  }[st.state] ?? st.state;
+  el.innerHTML = `<b class="${["timeout", "error"].includes(st.state) ? "warn" : ""}">${esc(text)}</b> ${lvl} <span class="muted">${esc(more)}</span>`;
+}
+
 // History panel: earlier observations of the same signal (matched by frequency and width)
 function showHistory(r) {
   const h = r.history, el = $("insp-history");
-  if (!h) { el.innerHTML = ""; return; }
+  if (!h) { el.innerHTML = r.signal_found === false ? '<div class="muted small">Not saved: no signal was found (noise is not an observation).</div>' : ""; return; }
   const p = h.profile, d = h.detector;
   const label = { new: "New: never inspected before", known: "Known signal", changed: "Changed since last time" }[h.status];
   const tip = { new: "No earlier observation matches this frequency and width. A signal profile was started.",
@@ -1130,30 +1363,10 @@ function showHistory(r) {
       <tbody>${rows}</tbody></table>
     <div class="muted small">Saved as observation #${r.observation_id} with its I/Q (${fmtHz(r.fs_channel_hz, 1)} channel): ${esc(r.iq_path)}</div>`;
 }
-async function runInspect(body) {
-  S.inspectReq = body;
-  $("inspector").classList.remove("hidden");
-  $("insp-msg").textContent = S.status?.mode === "live" ? `Capturing ${$("insp-secs").value} s of I/Q…` : "Reading I/Q from the recording…";
-  $("insp-again").disabled = true;
-  try { showInspection(await api("/api/session/inspect", { method: "POST", body: { ...body, seconds: parseFloat($("insp-secs").value) } })); }
-  catch (e) {
-    $("insp-msg").innerHTML = `<span class="warn">${esc(e.message)}</span>`;
-    // At the edge of the span: offer to tune there (live) and inspect again once the radio has settled
-    const t = body.track && (S.det?.tracks || []).find((x) => x.id === body.track);
-    if (S.status?.mode === "live" && t && e.message.includes("tune to it first")) {
-      $("insp-msg").insertAdjacentHTML("beforeend", ' <button id="insp-tune" class="small-btn">Tune there and inspect</button>');
-      $("insp-tune").onclick = async () => { tuneTo(t.f_center_hz); await new Promise((r) => setTimeout(r, 600)); runInspect(body); };
-    }
-  }
-  finally { $("insp-again").disabled = false; }
-}
-$("insp-again").onclick = () => S.inspectReq && runInspect(S.inspectReq);
-$("insp-close").onclick = () => $("inspector").classList.add("hidden");
-
 // ---------- Receiver Check ----------
 $("btn-check").onclick = async () => {
   const panel = $("check-panel");
-  panel.classList.remove("hidden");
+  showTab("check");
   panel.innerHTML = "<h3>Receiver Check</h3><p class=\"muted\">Trying 8 gain settings (about 2 seconds)… the spectrum jumps while it runs.</p>";
   $("btn-check").disabled = true;
   try { showCheck(await api("/api/session/check", { method: "POST" })); }
@@ -1197,26 +1410,46 @@ function showCheck(r) {
 }
 
 // ---------- tooltips ----------
-// Any element with data-tip explains itself after a short hover.
-let tipTimer = null, tipFor = null;
+// Explanations live on small (i) icons: hover one to read it, or click it to keep it
+// open (until you click elsewhere or press Esc). Buttons explain themselves after a
+// longer pause. Help → "Hover explanations on every control" shows them everywhere.
+let tipTimer = null, tipFor = null, tipPinned = null;
+function showTip(el) {
+  const tip = $("tip"), r = el.getBoundingClientRect();
+  tip.textContent = el.dataset.tip || el.dataset.tipAll;
+  tip.classList.remove("hidden");
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  const x = Math.min(Math.max(8, r.left), window.innerWidth - w - 8);
+  const y = r.bottom + 6 + h > window.innerHeight ? r.top - h - 6 : r.bottom + 6;
+  tip.style.left = x + "px"; tip.style.top = y + "px";
+}
+function hideTip() { clearTimeout(tipTimer); tipPinned = null; $("tip").classList.add("hidden"); }
 document.addEventListener("mouseover", (e) => {
-  const el = e.target.closest?.("[data-tip]");
+  if (tipPinned) return;                                   // a pinned explanation stays until dismissed
+  const el = e.target.closest?.(S.tipsAll ? "[data-tip], [data-tip-all]" : "[data-tip]");
   if (el === tipFor) return;
   tipFor = el;
   clearTimeout(tipTimer);
   $("tip").classList.add("hidden");
   if (!el) return;
-  tipTimer = setTimeout(() => {
-    const tip = $("tip"), r = el.getBoundingClientRect();
-    tip.textContent = el.dataset.tip;
-    tip.classList.remove("hidden");
-    const w = tip.offsetWidth, h = tip.offsetHeight;
-    const x = Math.min(Math.max(8, r.left), window.innerWidth - w - 8);
-    const y = r.bottom + 6 + h > window.innerHeight ? r.top - h - 6 : r.bottom + 6;
-    tip.style.left = x + "px"; tip.style.top = y + "px";
-  }, 350);
+  tipTimer = setTimeout(() => showTip(el), el.classList.contains("info") || S.tipsAll ? 200 : 900);
 });
-document.addEventListener("mousedown", () => { clearTimeout(tipTimer); $("tip").classList.add("hidden"); });
+// Click an (i): pin its explanation. Capture phase, so the click never reaches the
+// control the icon sits in (a checkbox label would otherwise toggle).
+document.addEventListener("click", (e) => {
+  const i = e.target.closest?.(".info");
+  if (!i || i.classList.contains("static")) return;
+  e.preventDefault(); e.stopPropagation();
+  if (tipPinned === i) { hideTip(); return; }
+  clearTimeout(tipTimer);
+  tipPinned = i; tipFor = i;
+  showTip(i);
+}, true);
+document.addEventListener("mousedown", (e) => {
+  if (e.target.closest?.(".info") || e.target.closest?.("#tip")) return;
+  hideTip();
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") hideTip(); });
 
 // ---------- antenna drawings ----------
 // Small illustrations so you can tell which antenna is which. Not to scale.
@@ -1368,6 +1601,12 @@ $("btn-synth").onclick = async (e) => {
   catch (err) { alert(err.message); }
   finally { e.target.disabled = false; e.target.textContent = "Make synthetic test scene"; }
 };
+$("btn-synth-am").onclick = async (e) => {
+  e.target.disabled = true; e.target.textContent = "Generating…";
+  try { await api("/api/recordings/synthetic?scene=am", { method: "POST" }); await loadHome(); }
+  catch (err) { alert(err.message); }
+  finally { e.target.disabled = false; e.target.textContent = "Make synthetic AM"; }
+};
 $("import-form").onsubmit = async (e) => {
   e.preventDefault();
   const f = new FormData(e.target), num = (k) => f.get(k) === "" ? null : parseFloat(f.get(k));
@@ -1393,3 +1632,226 @@ $("import-form").onsubmit = async (e) => {
     if (S.status.mode === "recording") loadOverview().catch(() => {});
   }
 })();
+
+// ================= SDR++-style controls =================
+// ---------- tabbed panel under the waterfall ----------
+function showTab(name, redraw = true) {
+  for (const b of document.querySelectorAll(".tabs button[data-tab]")) b.classList.toggle("active", b.dataset.tab === name);
+  const panes = { signals: "pane-signals", check: "check-panel" };
+  $("dock").classList.remove("collapsed");
+  for (const [k, id] of Object.entries(panes)) $(id).classList.toggle("hidden", k !== name);
+  scheduleDraw();
+}
+for (const b of document.querySelectorAll(".tabs button[data-tab]")) b.onclick = () => (b.dataset.tab === "inspector" ? openInspector() : showTab(b.dataset.tab));
+$("dock-hide").onclick = () => { $("dock").classList.toggle("collapsed"); scheduleDraw(); };
+$("dock-size").onclick = () => {
+  $("dock").classList.remove("collapsed");
+  const big = $("dock").classList.toggle("big");
+  $("dock-size").innerHTML = big ? "&#x2921;" : "&#x2922;";
+  scheduleDraw();
+};
+$("btn-help").onclick = (e) => { e.stopPropagation(); $("help-pop").classList.toggle("hidden"); };
+document.addEventListener("click", (e) => { if (!e.target.closest("#help-pop")) $("help-pop").classList.add("hidden"); });
+
+// ---------- dB range: Max / Min sliders + Auto ----------
+function syncDbSliders([lo, hi]) {
+  const auto = $("db-min").value === "" && $("db-max").value === "";
+  $("btn-db-auto").classList.toggle("active", auto);
+  if (document.activeElement !== $("sl-dbmax")) $("sl-dbmax").value = Math.round(hi);
+  if (document.activeElement !== $("sl-dbmin")) $("sl-dbmin").value = Math.round(lo);
+  $("dbmax-val").textContent = Math.round(hi);
+  $("dbmin-val").textContent = Math.round(lo);
+}
+function setDbFromSliders(which) {
+  let hi = parseFloat($("sl-dbmax").value), lo = parseFloat($("sl-dbmin").value);
+  if (hi - lo < 10) { if (which === "max") lo = hi - 10; else hi = lo + 10; }   // keep at least 10 dB
+  $("db-max").value = hi; $("db-min").value = lo;
+  scheduleDraw();
+}
+$("sl-dbmax").oninput = () => setDbFromSliders("max");
+$("sl-dbmin").oninput = () => setDbFromSliders("min");
+$("btn-db-auto").onclick = () => { $("db-max").value = ""; $("db-min").value = ""; scheduleDraw(); };
+
+// ---------- Zoom slider (0 = whole span, 100 = closest, ~32 bins) ----------
+function zoomLimits() {
+  if (!S.frame) return null;
+  const [bLo, bHi] = baseSpan();
+  return { W: bHi - bLo, minW: Math.min(bHi - bLo, 32 * S.frame.df), bLo, bHi };
+}
+function syncZoomSlider() {
+  const z = zoomLimits(), sl = $("sl-zoom");
+  if (!z || document.activeElement === sl) return;
+  sl.value = !S.zoom || z.W <= z.minW ? 0 : Math.round(100 * Math.log(z.W / Math.min(S.zoom.w, z.W)) / Math.log(z.W / z.minW));
+}
+$("sl-zoom").oninput = (e) => {
+  const z = zoomLimits();
+  if (!z) return;
+  const v = parseFloat(e.target.value) / 100;
+  if (v <= 0) { S.zoom = null; }
+  else {
+    const w = z.W * Math.pow(z.minW / z.W, v);
+    const [vLo, vHi] = viewSpan(), c0 = (vLo + vHi) / 2;
+    const c = Math.min(Math.max(c0, z.bLo + w / 2), z.bHi - w / 2);
+    S.zoom = { c, w };
+  }
+  showZoom();
+  scheduleDraw();
+};
+$("sl-zoom").onchange = () => $("sl-zoom").blur();
+
+// ================= v3: calmer help, selected-frequency panel =================
+// Explanations move from whole controls to a small (i) icon: hovering a control no
+// longer pops text; hovering the icon does. "Hover explanations" in Help restores both.
+function addInfoIcons(root = document) {
+  for (const el of root.querySelectorAll(".ctl[data-tip], .chk[data-tip], .stat[data-tip], .tool[data-tip], .big-freq[data-tip], .zoom[data-tip], th[data-tip], .grid-form label[data-tip]")) {
+    const tip = el.dataset.tip;
+    el.dataset.tipAll = tip;
+    el.removeAttribute("data-tip");
+    const i = document.createElement("span");
+    i.className = "info"; i.textContent = "i"; i.dataset.tip = tip;
+    const anchor = el.querySelector(":scope > .k, :scope > .sk");
+    if (anchor) anchor.appendChild(i);
+    else if (el.matches(".grid-form label")) el.insertBefore(i, el.firstChild.nextSibling);
+    else el.appendChild(i);
+  }
+}
+addInfoIcons();
+try { S.tipsAll = localStorage.getItem("tayf.tipsAll") === "1"; } catch (e) { S.tipsAll = false; }
+$("chk-tips-all").checked = S.tipsAll;
+$("chk-tips-all").onchange = (e) => { S.tipsAll = e.target.checked; try { localStorage.setItem("tayf.tipsAll", S.tipsAll ? "1" : "0"); } catch (err) { /* private mode */ } };
+
+// zoom buttons beside the slider
+$("btn-zoom-in").onclick = () => { if (S.frame) { const [a, b] = viewSpan(); zoomAt((a + b) / 2, 0.6); } };
+$("btn-zoom-out").onclick = () => { if (S.frame) { const [a, b] = viewSpan(); zoomAt((a + b) / 2, 1 / 0.6); } };
+// tune the radio to the selected frequency
+$("btn-tune-sel").onclick = () => { const t = inspTarget(); if (t) tuneTo(t.f_hz); };
+
+// compact signal list in the right panel (the full table is in the drawer)
+function showSigMini() {
+  const tr = S.det?.tracks || [];
+  const el = $("sig-mini");
+  if (!S.det?.on) { el.innerHTML = '<div class="empty">Detection is off (More settings).</div>'; return; }
+  if (!tr.length) { el.innerHTML = '<div class="empty">No signals yet.</div>'; return; }
+  el.innerHTML = tr.slice(0, 12).map((t) => `
+    <div class="sig-row${t.present ? "" : " gone"}${t.id === S.selTrack ? " sel" : ""}" data-track="${t.id}">
+      <span class="dot"></span><span>${fmtHz(t.f_center_hz, 4)}</span><span class="snr">${t.max_snr_db.toFixed(0)} dB</span>
+      ${S.status?.mode === "scan" ? "" : `<button class="mini-btn" data-inspect="${t.id}" title="Inspect">&#128269;</button>`}</div>`).join("");
+  const sel = tr.find((t) => t.id === S.selTrack);
+  $("sel-info").innerHTML = sel ? `Signal #${sel.id} · ${fmtHz(sel.bandwidth_hz, 1)} wide · SNR ${sel.max_snr_db.toFixed(1)} dB · ${sel.seen ? fmtSeen(sel.seen) : ""}` : "";
+}
+$("sig-mini").onclick = (e) => {
+  const ins = e.target.closest("[data-inspect]");
+  const row = e.target.closest("[data-track]");
+  if (!row) return;
+  const t = (S.det?.tracks || []).find((x) => x.id === parseInt(row.dataset.track));
+  if (!t) return;
+  S.selTrack = t.id;
+  if (S.status?.mode === "scan") { setSelection({ hz: t.f_center_hz }); }
+  else setInspTarget(t.f_center_hz, Math.max(t.bandwidth_hz, t.max_bandwidth_hz), false);
+  if (ins) runInspect({ track: t.id });
+  showCandidates(true);
+  scheduleDraw();
+};
+
+// ================= Home: three buttons, one panel at a time =================
+function openHomePanel(id) {
+  for (const el of document.querySelectorAll(".home-panel")) el.classList.toggle("hidden", el.id !== id);
+  for (const b of document.querySelectorAll("#home [data-open]")) b.classList.toggle("active", b.dataset.open === id);
+  try { localStorage.setItem("tayf.homePanel", id || ""); } catch (e) { /* private mode */ }
+}
+for (const b of document.querySelectorAll("#home [data-open]")) {
+  b.onclick = () => openHomePanel(b.classList.contains("active") ? null : b.dataset.open);
+}
+try { const last = localStorage.getItem("tayf.homePanel"); if (last && $(last)) openHomePanel(last); } catch (e) { /* none */ }
+
+// ================= v5: choose by hovering, inspection window, progress =================
+// The detected signal under a frequency, if any: a click there takes its centre and width.
+function boxAt(hz) {
+  const b = (S.det?.boxes || []).find((d) => hz >= d.f_lo_hz && hz <= d.f_hi_hz);
+  if (!b) return null;
+  const t = (S.det?.tracks || []).find((x) => x.id === b.track);
+  return { hz: t ? t.f_center_hz : (b.f_lo_hz + b.f_hi_hz) / 2, bw: t ? Math.max(t.bandwidth_hz, t.max_bandwidth_hz) : b.f_hi_hz - b.f_lo_hz, track: t ? t.id : null };
+}
+function previewAt(hz) {
+  if (S.status?.mode === "scan" || document.activeElement === $("insp-f")) return;
+  if (!S.previewing) { S.lockedVal = $("insp-f").value; S.previewing = true; $("insp-f").classList.add("preview"); }
+  const b = boxAt(hz);
+  S.hoverSel = b || { hz: Math.round(hz / 100) * 100, bw: parseFloat($("insp-bw").value) };
+  $("insp-f").value = (S.hoverSel.hz / 1e6).toFixed(6);
+}
+function endPreview() {
+  if (!S.previewing) return;
+  $("insp-f").value = S.lockedVal; S.previewing = false; S.hoverSel = null;
+  $("insp-f").classList.remove("preview");
+}
+function selectAt(hz) {
+  const b = boxAt(hz);
+  S.previewing = false; S.hoverSel = null; $("insp-f").classList.remove("preview");
+  if (b) { setInspTarget(b.hz, b.bw, false); S.selTrack = b.track; }
+  else { setInspTarget(Math.round(hz / 100) * 100, null, false); S.selTrack = null; }
+  S.lockedVal = $("insp-f").value;
+  showCandidates(true);
+  // keep previewing while the mouse stays on the plot
+  S.previewing = true; S.lockedVal = $("insp-f").value; $("insp-f").classList.add("preview");
+  scheduleDraw();
+}
+$("insp-f").addEventListener("change", () => { S.lockedVal = $("insp-f").value; S.selTrack = null; scheduleDraw(); });
+$("insp-f").addEventListener("focus", endPreview);
+
+// ---------- inspection window ----------
+function openInspModal() {
+  $("insp-modal").classList.remove("hidden");
+  $("btn-last-insp").classList.add("hidden");
+  // draw after the window has its size
+  requestAnimationFrame(() => drawInspPlots());
+}
+function closeInspModal() {
+  $("insp-modal").classList.add("hidden");
+  $("btn-last-insp").classList.toggle("hidden", !S.inspection);
+  setExpanded(null);
+}
+$("btn-last-insp").onclick = () => { if (S.inspection) openInspModal(); };
+$("insp-modal").addEventListener("mousedown", (e) => { if (e.target === $("insp-modal")) closeInspModal(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("insp-modal").classList.contains("hidden")) closeInspModal(); });
+$("insp-redo").onclick = () => { if (S.inspectReq) { closeInspModal(); runInspect(S.inspectReq); } };
+function setExpanded(id) {
+  const views = $("insp-views");
+  views.classList.toggle("one", !!id);
+  for (const d of views.children) d.classList.toggle("big", d.dataset.plot === id);
+  $("plots-all").classList.toggle("hidden", !id);
+  requestAnimationFrame(() => drawInspPlots());
+}
+for (const b of document.querySelectorAll("#insp-views .expand")) b.onclick = () => setExpanded(b.closest("[data-plot]").dataset.plot);
+$("plots-all").onclick = () => setExpanded(null);
+window.addEventListener("resize", () => { if (!$("insp-modal").classList.contains("hidden")) drawInspPlots(); });
+
+// ---------- progress while inspecting ----------
+let progTimer = null;
+function startProgress(secs) {
+  const el = $("insp-progress"), bar = el.querySelector(".bar"), fill = bar.querySelector("i"), txt = el.querySelector(".ptext");
+  el.classList.remove("hidden", "err");
+  $("insp-go").disabled = true;
+  $("insp-go").innerHTML = '<span class="spin"></span>Inspecting…';
+  const live = S.status?.mode === "live", t0 = performance.now();
+  clearInterval(progTimer);
+  if (live) {            // capture: the bar fills over the capture time, then measuring
+    bar.classList.remove("indet"); fill.style.width = "0%";
+    txt.textContent = `Capturing ${secs} s of I/Q…`;
+    progTimer = setInterval(() => {
+      const f = (performance.now() - t0) / 1000 / secs;
+      if (f < 1) { fill.style.width = `${(100 * f).toFixed(0)}%`; }
+      else { bar.classList.add("indet"); txt.textContent = "Measuring (channel, bandwidth, pulses, hints)…"; clearInterval(progTimer); }
+    }, 100);
+  } else {
+    bar.classList.add("indet");
+    txt.textContent = "Reading the recording and measuring…";
+  }
+}
+function stopProgress(error) {
+  clearInterval(progTimer);
+  $("insp-go").disabled = false;
+  $("insp-go").innerHTML = "&#128269; Inspect";
+  const el = $("insp-progress");
+  if (error) { el.classList.add("err"); el.querySelector(".bar").classList.remove("indet"); el.querySelector(".ptext").textContent = error; }
+  else el.classList.add("hidden");
+}

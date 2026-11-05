@@ -89,6 +89,16 @@ class InspectIn(BaseModel):
     save: bool = True                   # save the observation + its I/Q and match it to history
 
 
+class ArmIn(BaseModel):
+    f_hz: float                         # where to wait for a burst
+    bw_hz: float = 20e3                 # band watched (and inspected)
+    threshold_db: float = 10.0          # over the band's noise
+    pre_ms: float = 50.0                # kept before the trigger
+    post_ms: float = 200.0              # quiet time that ends the burst (also kept)
+    max_s: float = 3.0                  # longest capture
+    timeout_s: float = 30.0             # give up after this long without a trigger (live)
+
+
 class RecordIn(BaseModel):
     on: bool
 
@@ -196,8 +206,14 @@ def create_app(data_dir: str | Path = "data") -> FastAPI:
         return {"id": store.add_recording(rec)}
 
     @app.post("/api/recordings/synthetic")
-    def make_synthetic():
-        meta = synth.write_scene(rec_dir / "synthetic_scene")
+    def make_synthetic(scene: str = "default"):
+        """default: tone + WBFM + OOK at 100 MHz; am: AM at 120.700 MHz (1 kHz tone, 60 % depth)."""
+        if scene == "am":
+            meta = synth.write_am(rec_dir / "synthetic_am")
+        elif scene == "default":
+            meta = synth.write_scene(rec_dir / "synthetic_scene")
+        else:
+            raise HTTPException(400, "scene must be 'default' or 'am'")
         return {"id": store.add_recording(SigMFRecording.open(meta))}
 
     # --- session --------------------------------------------------------
@@ -307,6 +323,31 @@ def create_app(data_dir: str | Path = "data") -> FastAPI:
             raise HTTPException(400, str(e))
         except RuntimeError as e:
             raise HTTPException(409, str(e))
+
+    @app.get("/api/session/inspect/view")
+    def inspect_view(key: str, t0_ms: float, t1_ms: float):
+        """Zoom: envelope, I/Q and instantaneous frequency of a recent inspection between t0 and t1."""
+        try:
+            return manager.inspect_view(key, t0_ms, t1_ms)
+        except KeyError as e:
+            raise HTTPException(404, str(e).strip("'"))
+
+    @app.post("/api/session/arm")
+    def arm(body: ArmIn):
+        try:
+            return manager.arm(**body.model_dump())
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+
+    @app.get("/api/session/arm")
+    def arm_status():
+        return manager.arm_status()
+
+    @app.delete("/api/session/arm")
+    def disarm():
+        return manager.disarm()
 
     @app.get("/api/history")
     def history(f_hz: float, bw_hz: float = 10e3):

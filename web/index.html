@@ -13,9 +13,54 @@
   </header>
 
   <!-- Home: choose what to analyse -->
-  <main id="home" class="view">
-    <section class="card">
-      <h2>Analyze a recording</h2>
+  <main id="home" class="view home">
+    <div class="home-hero">
+      <h1>Tayf <span class="ar">طيف</span></h1>
+      <p class="muted">What would you like to do?</p>
+      <span id="dev-status" class="muted small">Checking for a HackRF…</span>
+    </div>
+    <div class="mode-buttons">
+      <button class="mode-btn" data-open="home-live"><span class="ico live">&#128225;</span><b>Live</b><span>Watch the spectrum in real time, inspect and record</span></button>
+      <button class="mode-btn" data-open="home-scan"><span class="ico scan">&#128269;</span><b>Scan</b><span>Sweep a wide band to find signals</span></button>
+      <button class="mode-btn" data-open="home-rec"><span class="ico rec">&#9654;</span><b>Recording</b><span>Open a saved I/Q file</span></button>
+    </div>
+    <div class="home-panels">
+    <section class="card home-panel hidden" id="home-live">
+      <div class="card-h"><span class="ico live">&#128225;</span><div><h2>Live monitor</h2><p class="muted">Watch the spectrum in real time, inspect and record.</p></div></div>
+      <form id="live-form" class="grid-form">
+        <label data-tip="The real HackRF, or a simulated one (made-up signals) for trying things without hardware.">Radio
+          <select name="radio"><option value="hackrf">HackRF One</option><option value="sim">Simulated HackRF (no hardware)</option></select>
+        </label>
+        <label>Frequency (MHz) <input name="center_mhz" type="number" step="any" value="98.5" required></label>
+        <label data-tip="Sample rate = how much spectrum you see at once. 10 and 12.5 MS/s have the flattest floor on this HackRF; at 2 and 4 MS/s signals just outside the span fold in near the edges.">Sample rate <select name="sample_rate_hz" class="sel-rate"></select></label>
+        <label data-tip="The antenna on the HackRF. Saved with the session and recordings, and used for range warnings.">Antenna <select name="antenna_id" id="live-antenna"></select></label>
+        <label data-tip="RF amplifier, +14 dB in front of everything. Helps very weak signals, but overloads easily near strong transmitters. Keep it off unless you need it.">Amp (+14 dB) <select name="amp"><option value="0">off</option><option value="1">on</option></select></label>
+        <label data-tip="LNA (IF) gain, 0–40 dB in 8 dB steps. Set it first: it decides sensitivity (on this HackRF its own front-end noise takes over above ~25–34 dB). Lower it if strong signals overload; FM band: 24 dB.">LNA gain (dB) <select name="lna_db" class="sel-lna"></select></label>
+        <label data-tip="VGA (baseband) gain, 0–62 dB in 2 dB steps. Set it after the LNA, just high enough that the noise floor clears the ADC floor (about 16–21 dB at LNA 32). More only brings clipping closer.">VGA gain (dB) <select name="vga_db" class="sel-vga"></select></label>
+        <div class="wide"><span id="ant-advice" class="muted small"></span></div>
+        <div class="wide"><button type="submit">Start live</button> <span id="live-msg" class="muted"></span></div>
+      </form>
+    </section>
+    <section class="card home-panel hidden" id="home-scan">
+      <div class="card-h"><span class="ico scan">&#128269;</span><div><h2>Scan a band</h2><p class="muted">Sweep a wide range to find signals (power only), then open one live.</p></div></div>
+      <form id="scan-form" class="grid-form">
+        <label data-tip="The real HackRF, or a simulated one (made-up signals) for trying things without hardware.">Radio
+          <select name="radio"><option value="hackrf">HackRF One</option><option value="sim">Simulated HackRF (no hardware)</option></select>
+        </label>
+        <label data-tip="Band presets for Lebanon (ITU Region 1): range, bin width, gains and antenna. &quot;to verify&quot; = only expected from the allocation table, not yet confirmed by a real scan.">Band preset <select name="preset" class="sel-preset"></select></label>
+        <label>From (MHz) <input name="f_lo_mhz" type="number" step="any" required></label>
+        <label>To (MHz) <input name="f_hi_mhz" type="number" step="any" required></label>
+        <label data-tip="Width of one frequency bin of the scan. Finer bins separate narrow signals and lower the floor per bin, but each sweep takes longer.">Bin width <select name="bin_hz" class="sel-bin"></select></label>
+        <label data-tip="The antenna on the HackRF. Saved with the session and recordings, and used for range warnings.">Antenna <select name="antenna_id" id="scan-antenna"></select></label>
+        <label data-tip="RF amplifier, +14 dB in front of everything. Helps very weak signals, but overloads easily near strong transmitters. Keep it off unless you need it.">Amp (+14 dB) <select name="amp"><option value="0">off</option><option value="1">on</option></select></label>
+        <label data-tip="LNA (IF) gain, 0–40 dB in 8 dB steps. Set it first: it decides sensitivity (on this HackRF its own front-end noise takes over above ~25–34 dB). Lower it if strong signals overload; FM band: 24 dB.">LNA gain (dB) <select name="lna_db" class="sel-lna"></select></label>
+        <label data-tip="VGA (baseband) gain, 0–62 dB in 2 dB steps. Set it after the LNA, just high enough that the noise floor clears the ADC floor (about 16–21 dB at LNA 32). More only brings clipping closer.">VGA gain (dB) <select name="vga_db" class="sel-vga"></select></label>
+        <div class="wide preset-note small" id="scan-preset-note"></div>
+        <div class="wide"><button type="submit">Start scan</button> <span id="scan-msg" class="muted"></span></div>
+      </form>
+    </section>
+    <section class="card home-panel hidden" id="home-rec">
+      <div class="card-h"><span class="ico rec">&#9654;</span><div><h2>Open a recording</h2><p class="muted">Analyse a saved I/Q file.</p></div></div>
       <table class="list" id="rec-table">
         <thead><tr><th>Name</th><th>Center</th><th>Sample rate</th><th>Duration</th><th>Format</th><th>History</th><th></th></tr></thead>
         <tbody></tbody>
@@ -23,6 +68,7 @@
       <p class="muted" id="rec-empty">No recordings yet. Make the synthetic test scene or import a file.</p>
       <div class="row">
         <button id="btn-synth">Make synthetic test scene</button>
+        <button id="btn-synth-am" data-tip="5 s of AM at 120.700 MHz (airband-like): 1 kHz audio tone, 60 % modulation depth, in noise. For checking the Signal Inspector against a known AM signal.">Make synthetic AM</button>
       </div>
       <details>
         <summary>Import a file from disk</summary>
@@ -43,223 +89,297 @@
         </form>
       </details>
     </section>
-
-    <section class="card">
-      <h2>Live with HackRF</h2>
-      <p id="dev-status" class="muted">Checking for a HackRF…</p>
-      <form id="live-form" class="grid-form">
-        <label data-tip="The real HackRF, or a simulated one (made-up signals) for trying things without hardware.">Radio
-          <select name="radio"><option value="hackrf">HackRF One</option><option value="sim">Simulated HackRF (no hardware)</option></select>
-        </label>
-        <label>Frequency (MHz) <input name="center_mhz" type="number" step="any" value="98.5" required></label>
-        <label data-tip="Sample rate = how much spectrum you see at once. 10 and 12.5 MS/s have the flattest floor on this HackRF; at 2 and 4 MS/s signals just outside the span fold in near the edges.">Sample rate <select name="sample_rate_hz" class="sel-rate"></select></label>
-        <label data-tip="The antenna on the HackRF. Saved with the session and recordings, and used for range warnings.">Antenna <select name="antenna_id" id="live-antenna"></select></label>
-        <label data-tip="RF amplifier, +14 dB in front of everything. Helps very weak signals, but overloads easily near strong transmitters. Keep it off unless you need it.">Amp (+14 dB) <select name="amp"><option value="0">off</option><option value="1">on</option></select></label>
-        <label data-tip="LNA (IF) gain, 0–40 dB in 8 dB steps. Set it first: it decides sensitivity (on this HackRF its own front-end noise takes over above ~25–34 dB). Lower it if strong signals overload; FM band: 24 dB.">LNA gain (dB) <select name="lna_db" class="sel-lna"></select></label>
-        <label data-tip="VGA (baseband) gain, 0–62 dB in 2 dB steps. Set it after the LNA, just high enough that the noise floor clears the ADC floor (about 16–21 dB at LNA 32). More only brings clipping closer.">VGA gain (dB) <select name="vga_db" class="sel-vga"></select></label>
-        <div class="wide"><span id="ant-advice" class="muted small"></span></div>
-        <div class="wide"><button type="submit">Start live</button> <span id="live-msg" class="muted"></span></div>
-      </form>
-    </section>
-
-    <section class="card">
-      <h2>Scan a band</h2>
-      <p class="muted small">The HackRF hops across the range in 20 MHz steps (hackrf_sweep, about 8 GHz per second) and shows power only. Use it to find signals, then click one to open it in live mode.</p>
-      <form id="scan-form" class="grid-form">
-        <label data-tip="The real HackRF, or a simulated one (made-up signals) for trying things without hardware.">Radio
-          <select name="radio"><option value="hackrf">HackRF One</option><option value="sim">Simulated HackRF (no hardware)</option></select>
-        </label>
-        <label data-tip="Band presets for Lebanon (ITU Region 1): range, bin width, gains and antenna. &quot;to verify&quot; = only expected from the allocation table, not yet confirmed by a real scan.">Band preset <select name="preset" class="sel-preset"></select></label>
-        <label>From (MHz) <input name="f_lo_mhz" type="number" step="any" required></label>
-        <label>To (MHz) <input name="f_hi_mhz" type="number" step="any" required></label>
-        <label data-tip="Width of one frequency bin of the scan. Finer bins separate narrow signals and lower the floor per bin, but each sweep takes longer.">Bin width <select name="bin_hz" class="sel-bin"></select></label>
-        <label data-tip="The antenna on the HackRF. Saved with the session and recordings, and used for range warnings.">Antenna <select name="antenna_id" id="scan-antenna"></select></label>
-        <label data-tip="RF amplifier, +14 dB in front of everything. Helps very weak signals, but overloads easily near strong transmitters. Keep it off unless you need it.">Amp (+14 dB) <select name="amp"><option value="0">off</option><option value="1">on</option></select></label>
-        <label data-tip="LNA (IF) gain, 0–40 dB in 8 dB steps. Set it first: it decides sensitivity (on this HackRF its own front-end noise takes over above ~25–34 dB). Lower it if strong signals overload; FM band: 24 dB.">LNA gain (dB) <select name="lna_db" class="sel-lna"></select></label>
-        <label data-tip="VGA (baseband) gain, 0–62 dB in 2 dB steps. Set it after the LNA, just high enough that the noise floor clears the ADC floor (about 16–21 dB at LNA 32). More only brings clipping closer.">VGA gain (dB) <select name="vga_db" class="sel-vga"></select></label>
-        <div class="wide preset-note small" id="scan-preset-note"></div>
-        <div class="wide"><button type="submit">Start scan</button> <span id="scan-msg" class="muted"></span></div>
-      </form>
-    </section>
-
-    <section class="card">
-      <h2>Antennas</h2>
-      <p class="muted small">Hover a row to see the antenna and what it covers. Drawings are illustrations, not to scale.</p>
+    <section class="card home-panel hidden" id="home-ant">
+      <div class="card-h"><span class="ico ant">&#128246;</span><div><h2>Antennas</h2><p class="muted">Hover a row to see the antenna and what it covers.</p></div></div>
       <table class="list" id="ant-table">
         <thead><tr><th></th><th>Name</th><th>Range</th><th>Claimed gain</th><th>Uses</th><th>Notes</th></tr></thead>
         <tbody></tbody>
       </table>
       <div id="ant-card" class="ant-card hidden"></div>
     </section>
-
-    <section class="card">
-      <h2>Recent sessions</h2>
+    <section class="card home-panel hidden" id="home-sess">
+      <div class="card-h"><span class="ico hist">&#128339;</span><div><h2>Recent sessions</h2></div></div>
       <table class="list" id="sess-table">
         <thead><tr><th>Started (UTC)</th><th>Mode</th><th>Recording</th><th>Ended</th></tr></thead>
         <tbody></tbody>
       </table>
     </section>
+    </div>
+    <div class="home-links">
+      <button class="link-btn" data-open="home-ant">&#128246; Antennas</button>
+      <button class="link-btn" data-open="home-sess">&#128339; Recent sessions</button>
+    </div>
   </main>
 
-  <!-- Analysis: spectrum, waterfall, timeline -->
+  <!-- Analysis: setup left, spectrum + waterfall centre, selected frequency right, results drawer below -->
   <main id="analysis" class="view hidden">
-    <div class="toolbar">
-      <button id="btn-back">&larr; Home</button>
-      <strong id="an-title"></strong>
-      <span id="an-info" class="muted"></span>
+    <header class="app-bar">
+      <button id="btn-back" class="icon-btn" data-tip="Close this session and go back to the home page.">&#8962;</button>
+      <a class="brand small-brand" href="#">Tayf <span class="ar">طيف</span></a>
+      <span id="session-badge2" class="mode-pill"></span>
+      <div class="an-title"><strong id="an-title"></strong><span id="an-info" class="muted"></span></div>
       <span class="spacer"></span>
       <button id="btn-live-back" class="live-only hidden" data-tip="Return to the scan you came from, with its range and gains.">&larr; Back to scan</button>
-      <button id="btn-play" data-tip="Live and scan: freeze the display (the radio keeps running). Recordings: play or pause.">Play</button>
-      <label class="rec-only" data-tip="Playback speed. Above 1× each frame averages more samples, so the floor looks calmer.">Speed
-        <select id="sel-speed">
-          <option value="0.25">0.25×</option><option value="0.5">0.5×</option>
-          <option value="1" selected>1×</option><option value="2">2×</option>
-          <option value="4">4×</option><option value="8">8×</option>
-        </select>
-      </label>
-      <label class="no-scan" data-tip="Number of FFT bins across the span. Doubling it halves the resolution bandwidth (RBW): narrow signals rise 3 dB above the floor (processing gain, notebook 01), but each frame needs more samples. When zoomed in, a bigger FFT shows more detail.">FFT size
-        <select id="sel-nfft">
-          <option>512</option><option>1024</option><option selected>2048</option>
-          <option>4096</option><option>8192</option><option>16384</option>
-        </select>
-      </label>
-      <label data-tip="Vertical scale of the spectrum and the colours of the waterfall. Leave empty for automatic: from the floor − 10 dB up to the strongest signal + 5 dB.">dB range
-        <input id="db-min" type="number" step="5" placeholder="auto"> to
-        <input id="db-max" type="number" step="5" placeholder="auto">
-      </label>
-      <label class="no-scan" data-tip="Subtracts each block's average, which removes the HackRF's DC spike at the LO (14–18 dB above the floor here, ~2 dB after removal). Display only: recordings stay raw."><input type="checkbox" id="chk-dc" checked> Remove DC</label>
-      <label data-tip="Hold: keeps the highest value seen in each bin, so short bursts (key fobs, 433 MHz sensors, Wi-Fi) stay visible. Decay: the same, but old peaks sink 10 dB per second, so it shows what happened recently. The marker shows the highest point in view. Kept at the right frequencies when you retune.">Peak hold
-        <select id="sel-hold"><option value="off">off</option><option value="hold">hold</option><option value="decay">decay</option></select>
-      </label>
-      <button id="btn-hold-clear" class="small-btn" data-tip="Start the peak hold again from now.">Clear</button>
-      <label data-tip="Averages each bin over recent frames (in power, not dB). The floor gets calmer, so weak steady signals are easier to see; short bursts get flattened. Light ≈ 2 frames, medium ≈ 5, heavy ≈ 15. The waterfall stays unsmoothed.">Smoothing
-        <select id="sel-smooth"><option value="off">off</option><option value="light">light</option><option value="medium">medium</option><option value="heavy">heavy</option></select>
-      </label>
-      <label data-tip="Signal detection (FCME): finds signals in every frame and tracks them over time. Boxes mark this frame's detections with their track number; the candidate table under the waterfall lists every signal seen for at least 3 of 5 frames."><input type="checkbox" id="chk-detect" checked> Detect</label>
-      <label data-tip="How far a signal's strongest bin must stand above the local noise floor to be detected. Lower finds weaker signals but risks false alarms from floor ripple; 6 dB is the default (notebook 03)."> min SNR <input id="in-minsnr" type="number" min="2" max="40" step="1" value="6" style="width:52px"> dB</label>
-      <label data-tip="Shows the band presets (Lebanon, ITU Region 1) along the top of the spectrum."><input type="checkbox" id="chk-bands" checked> Bands</label>
-      <label data-tip="Marks carriers the HackRF makes by itself (measured in notebook 02 with nothing connected: 14, 40, 80, 120, 160, 200, 2200 MHz), so they are not taken for real signals."><input type="checkbox" id="chk-spurs" checked> Receiver spurs</label>
-      <label class="rec-only" data-tip="Labels stored in the recording, e.g. the true signals of the synthetic test scene."><input type="checkbox" id="chk-truth" checked> Annotations</label>
+      <button id="btn-help" class="ghost-btn" data-tip="Mouse controls and help settings.">? Help</button>
+    </header>
+    <div id="help-pop" class="help-pop hidden">
+      <label class="chk"><input type="checkbox" id="chk-tips-all"> Hover explanations on every control</label>
+      <p class="muted small">Off: explanations appear only on the <span class="info static">i</span> icons.</p>
+      <b>Spectrum and waterfall</b>
+      <ul>
+        <li class="live-only"><b>Click</b>: select a frequency (inside a detected signal's box it takes the signal's centre and width). <b>Double-click</b>: tune there. <b>Drag</b>: move along the band. <b>Wheel</b>: one tuning step (Shift: 10× finer).</li>
+        <li class="rec-only"><b>Click</b>: select a frequency. <b>Wheel</b>: zoom. <b>Drag</b>: pan.</li>
+        <li class="scan-only"><b>Click</b>: select a signal. <b>Wheel</b>: zoom. <b>Drag</b>: pan.</li>
+        <li class="no-scan"><b>Ctrl + wheel</b> or <b>pinch</b>: zoom.</li>
+      </ul>
+      <b>Inspector time plots</b>
+      <ul><li><b>Wheel</b>: zoom in time. <b>Drag</b>: pan. <b>Double-click</b>: whole capture.</li></ul>
+      <p class="muted small scan-only">hackrf_sweep power is per bin in dB relative to full scale (uncalibrated). No ADC level or clipping readout in scan mode: if strong signals look flat-topped, lower the gain.</p>
     </div>
 
-    <!-- Scan range and gain (scan sessions only) -->
-    <div class="toolbar scan-only">
-      <label data-tip="Band presets for Lebanon (ITU Region 1). A preset sets the range, bin width, gains and antenna. &quot;seen here&quot; = confirmed by a real scan; &quot;to verify&quot; = only expected from the allocation table.">Preset <select id="scan-preset" class="sel-preset"></select></label>
-      <label data-tip="Frequency range to sweep. The HackRF hops in 20 MHz steps, about 8 GHz per second.">From <input id="scan-lo" type="number" step="any" class="wide-num"> to
-        <input id="scan-hi" type="number" step="any" class="wide-num"> MHz</label>
-      <label data-tip="Width of one frequency bin of the scan. Finer bins separate narrow signals and lower the floor per bin, but each sweep takes longer.">Bin <select id="scan-bin" class="sel-bin"></select></label>
-      <label data-tip="RF amplifier, +14 dB in front of everything. Helps very weak signals, but overloads easily near strong transmitters. Keep it off unless you need it."><input type="checkbox" id="scan-amp"> Amp +14 dB</label>
-      <label data-tip="LNA (IF) gain, 0–40 dB in 8 dB steps. Set it first: it decides sensitivity. Lower it if the floor jumps by more than the gain you add (overload; FM band: 24 dB).">LNA <select id="scan-lna" class="sel-lna"></select> dB</label>
-      <label data-tip="VGA (baseband) gain, 0–62 dB in 2 dB steps. Set it after the LNA, just high enough to lift the noise floor clear of the ADC floor.">VGA <select id="scan-vga" class="sel-vga"></select> dB</label>
-      <label data-tip="The antenna on the HackRF. Saved with the session and used for the range warning.">Antenna <select id="scan-ant"></select></label>
-      <span id="scan-warn" class="warn small"></span>
-    </div>
-    <div class="toolbar scan-only">
-      <span id="scan-sel" class="muted small"></span>
-      <span id="scan-actions" class="hidden">
-        <label data-tip="Sample rate of the live view that opens = how much spectrum it shows at once.">Live span <select id="scan-live-rate" class="sel-rate"></select></label>
-        <button id="btn-go-live" data-tip="Stop the scan and open live mode (with I/Q) tuned to the selected signal.">Open live here</button>
-      </span>
-      <button id="btn-zoom" class="hidden" data-tip="Rescan only the part on screen, with bins fine enough for about 1000–4000 points.">Scan this range</button>
-      <span id="scan-preset-info" class="muted small preset-note"></span>
+    <div class="layout">
+      <!-- ================= left: setup ================= -->
+      <aside class="side left">
+        <section class="pcard">
+          <h4>Source</h4>
+          <div class="ctl live-only" data-tip="Sample rate = how much spectrum you see at once. On this HackRF 10 and 12.5 MS/s have the flattest floor; at 2 and 4 MS/s its filter can't go below 1.75 MHz, so signals just outside the span fold in near the edges.">
+            <span class="k">Sample rate</span><select id="sel-rate" class="sel-rate"></select></div>
+          <label class="chk live-only" data-tip="Tunes the HackRF's oscillator (LO) a little away from your frequency (10 % of the sample rate, at least 100 kHz), so the DC spike at the LO doesn't sit on your signal."><input type="checkbox" id="chk-offset" checked> Offset tuning</label>
+          <div class="ctl rec-only" data-tip="Playback speed. Above 1× each frame averages more samples, so the floor looks calmer.">
+            <span class="k">Speed</span>
+            <select id="sel-speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select></div>
+          <div class="ctl scan-only" data-tip="Band presets for Lebanon (ITU Region 1). A preset sets the range, bin width, gains and antenna. &quot;seen here&quot; = confirmed by a real scan; &quot;to verify&quot; = only expected from the allocation table.">
+            <span class="k">Preset</span><select id="scan-preset" class="sel-preset"></select></div>
+          <div class="ctl scan-only" data-tip="Frequency range to sweep (MHz). The HackRF hops in 20 MHz steps, about 8 GHz per second.">
+            <span class="k">Range</span><input id="scan-lo" type="number" step="any" class="num"><span class="u">–</span><input id="scan-hi" type="number" step="any" class="num"></div>
+          <div class="ctl scan-only" data-tip="Width of one frequency bin of the scan. Finer bins separate narrow signals and lower the floor per bin, but each sweep takes longer.">
+            <span class="k">Bin</span><select id="scan-bin" class="sel-bin"></select></div>
+          <div id="scan-preset-info" class="muted small preset-note scan-only"></div>
+        </section>
+
+        <section class="pcard no-rec">
+          <h4>Antenna</h4>
+          <div class="ctl live-only" data-tip="The antenna on the HackRF. Saved with recordings; if the frequency is outside its rated range you get an alert, nothing is blocked.">
+            <select id="sel-antenna"></select></div>
+          <div class="ctl scan-only" data-tip="The antenna on the HackRF. Saved with the session; if the range goes outside its rating you get an alert, nothing is blocked.">
+            <select id="scan-ant"></select></div>
+        </section>
+
+        <section class="pcard no-rec">
+          <h4>Gain <span id="gain-total" class="h-val"></span></h4>
+          <label class="chk live-only" data-tip="RF amplifier, +14 dB in front of everything. Helps very weak signals, but overloads easily near strong transmitters. Keep it off unless you need it."><input type="checkbox" id="chk-amp"> Amp +14 dB</label>
+          <div class="ctl slider live-only" data-tip="LNA (IF) gain, 0–40 dB in 8 dB steps. Set it first: it decides sensitivity. On this HackRF its own front-end noise only takes over above ~25–34 dB of LNA (notebook 02). Lower it if strong signals overload (watch Clipping; FM band: 24 dB).">
+            <span class="k">LNA</span><input id="sel-lna" type="range" min="0" max="40" step="8"><b id="lna-val" class="v"></b></div>
+          <div class="ctl slider live-only" data-tip="VGA (baseband) gain, 0–62 dB in 2 dB steps. Set it after the LNA, just high enough that the noise floor clears the ADC floor (about 16–21 dB at LNA 32). More only brings clipping closer.">
+            <span class="k">VGA</span><input id="rng-vga" type="range" min="0" max="62" step="2"><b id="vga-val" class="v"></b></div>
+          <label class="chk live-only" data-tip="Automatic gain control. It changes the gain only when the level is clearly wrong: at once if the ADC clips or runs too hot (above −10 dBFS), and only after 2 s if it stays too low (below −35 dBFS). It steps calmly and follows the gain rule: LNA first, then VGA. Changing a gain by hand turns it off. The amp stays manual."><input type="checkbox" id="chk-agc"> Auto gain</label>
+          <div id="agc-info" class="muted small live-only"></div>
+          <button id="btn-check" class="live-only wide-btn" data-tip="Tries 8 gain settings in about 2 seconds, then suggests the best one for this band and explains the noise floor. Your gains are put back afterwards; Apply uses the suggestion.">Receiver Check</button>
+          <label class="chk scan-only" data-tip="RF amplifier, +14 dB in front of everything. Helps very weak signals, but overloads easily near strong transmitters."><input type="checkbox" id="scan-amp"> Amp +14 dB</label>
+          <div class="ctl slider scan-only" data-tip="LNA (IF) gain, 0–40 dB in 8 dB steps. Set it first: it decides sensitivity. Lower it if the floor jumps by more than the gain you add (overload; FM band: 24 dB).">
+            <span class="k">LNA</span><input id="scan-lna" type="range" min="0" max="40" step="8"><b id="scan-lna-val" class="v"></b></div>
+          <div class="ctl slider scan-only" data-tip="VGA (baseband) gain, 0–62 dB in 2 dB steps. Set it after the LNA, just high enough to lift the noise floor clear of the ADC floor.">
+            <span class="k">VGA</span><input id="scan-vga" type="range" min="0" max="62" step="2"><b id="scan-vga-val" class="v"></b></div>
+        </section>
+
+        <details class="pcard fold-card">
+          <summary><h4>More settings</h4></summary>
+          <div class="sub-t">Display</div>
+          <div class="ctl no-scan" data-tip="Number of FFT bins across the span. Doubling it halves the resolution bandwidth (RBW): narrow signals rise 3 dB above the floor (processing gain, notebook 01), but each frame needs more samples.">
+            <span class="k">FFT size</span>
+            <select id="sel-nfft"><option>512</option><option>1024</option><option selected>2048</option><option>4096</option><option>8192</option><option>16384</option></select></div>
+          <div class="ctl" data-tip="Averages each bin over recent frames (in power, not dB). The floor gets calmer, so weak steady signals are easier to see; short bursts get flattened. The waterfall stays unsmoothed.">
+            <span class="k">Smoothing</span>
+            <select id="sel-smooth"><option value="off">off</option><option value="light">light</option><option value="medium">medium</option><option value="heavy">heavy</option></select></div>
+          <label class="chk no-scan" data-tip="Subtracts each block's average, which removes the HackRF's DC spike at the LO (14–18 dB above the floor here, ~2 dB after removal). Display only: recordings stay raw."><input type="checkbox" id="chk-dc" checked> Remove DC spike</label>
+          <label class="chk" data-tip="Shows the band presets (Lebanon, ITU Region 1) along the top of the spectrum."><input type="checkbox" id="chk-bands" checked> Band names</label>
+          <label class="chk" data-tip="Marks carriers the HackRF makes by itself (measured in notebook 02 with nothing connected), so they are not taken for real signals."><input type="checkbox" id="chk-spurs" checked> Receiver spurs</label>
+          <label class="chk rec-only" data-tip="Labels stored in the recording, e.g. the true signals of the synthetic test scene."><input type="checkbox" id="chk-truth" checked> Annotations</label>
+          <div class="sub-t">Detection</div>
+          <label class="chk" data-tip="Signal detection (FCME): finds signals in every frame and tracks them. Boxes mark this frame's detections; the Signals tab lists every signal seen for at least 3 of 5 frames."><input type="checkbox" id="chk-detect" checked> Detect signals</label>
+          <div class="ctl" data-tip="How far a signal's strongest bin must stand above the local noise floor to be detected. Lower finds weaker signals but risks false alarms; 6 dB is the default (notebook 03).">
+            <span class="k">Min SNR</span><input id="in-minsnr" type="number" min="2" max="40" step="1" value="6" class="num"><span class="u">dB</span></div>
+        </details>
+      </aside>
+
+      <!-- ================= centre: info strip, spectrum, waterfall ================= -->
+      <section class="centre">
+        <div class="strip">
+          <div class="strip-row">
+          <button id="btn-play" class="round-btn" data-tip="Live and scan: freeze the display (the radio keeps running). Recordings: play or pause.">Play</button>
+          <button id="btn-rec" class="round-btn rec live-only" data-tip="Save everything the HackRF receives, raw (8-bit I/Q), as a SigMF recording. Retunes and gain changes are kept as separate segments.">&#9679;</button>
+          <div class="stat freq live-only" data-tip="The frequency you are tuned to. Type a value and press Enter, or click, drag or scroll on the spectrum.">
+            <span class="sk">Frequency</span>
+            <div class="freq-row"><input id="in-freq" type="number" step="0.1"><span class="unit">MHz</span>
+              <select id="sel-step" data-tip="How far one mouse-wheel notch tunes. Hold Shift for 10× finer.">
+                <option value="10000">10k</option><option value="100000" selected>100k</option><option value="1000000">1M</option><option value="10000000">10M</option></select></div>
+          </div>
+          <span class="spacer"></span>
+          <span id="ant-warn" class="alert-chip live-only"></span>
+          <span id="scan-warn" class="alert-chip scan-only"></span>
+          <span id="rec-info" class="muted small live-only"></span>
+          </div>
+          <div class="stats">
+          <b id="ro-tuned" class="hidden"></b>
+          <div class="stat rec-only"><span class="sk">Time</span><b id="ro-time">0.000 s</b></div>
+          <div class="stat wide2 scan-only"><span class="sk">Range</span><b id="ro-range">–</b></div>
+          <div class="stat wide2 scan-only"><span class="sk">Sweeps</span><b id="ro-sweeps">–</b></div>
+          <div class="stat wide2 live-only" data-tip="Where the HackRF's oscillator really is; its DC spike sits here."><span class="sk">LO</span><b id="ro-lo">–</b></div>
+          <div class="stat"><span class="sk"><span class="no-scan">RBW</span><span class="scan-only">Bin</span></span><b id="ro-rbw">–</b></div>
+          <div class="stat wide2" data-tip="Median of all bins: a floor estimate that strong signals barely move."><span class="sk">Floor</span><b id="ro-floor">–</b></div>
+          <div class="stat no-scan" data-tip="Total power of the samples relative to full scale. Below −35 dBFS the 8-bit converter barely sees the noise: raise the gain."><span class="sk">ADC</span><b id="ro-level">–</b></div>
+          <div class="stat no-scan" data-tip="Share of samples at full scale. Above 0.1 % lower the gain: clipping creates false signals."><span class="sk">Clip</span><b id="ro-clip">–</b></div>
+          <div class="stat live-only" data-tip="Times the HackRF lost samples because the PC didn't read them in time."><span class="sk">Overflows</span><b id="ro-ovf">0</b></div>
+          </div>
+        </div>
+        <div class="pcard plot-card spec-card">
+          <div class="plot-head">
+            <h4>Spectrum</h4>
+            <span class="tools">
+              <span class="tool" data-tip="Hold keeps the highest value seen in each bin, so short bursts stay visible. Decay: old peaks sink 10 dB per second.">Peak
+                <select id="sel-hold"><option value="off">off</option><option value="hold">hold</option><option value="decay">decay</option></select>
+                <button id="btn-hold-clear" class="mini-btn" data-tip="Start the peak hold again from now.">&#10227;</button></span>
+              <span id="ro-peak-wrap" class="tool hidden"><b id="ro-peak">–</b></span>
+              <span class="tool" data-tip="dB range of the spectrum and the waterfall colours. Auto follows the floor and the strongest signal; typing a value turns it off. Raise Min to hide noise in the waterfall.">dB
+                <input id="sl-dbmin" type="number" step="5" class="num tiny"> to <input id="sl-dbmax" type="number" step="5" class="num tiny">
+                <button id="btn-db-auto" class="mini-btn active">Auto</button>
+                <span class="hidden"><b id="dbmin-val"></b><b id="dbmax-val"></b><input id="db-min" type="hidden"><input id="db-max" type="hidden"></span></span>
+            </span>
+          </div>
+          <div class="plot spec"><canvas id="cv-spectrum"></canvas></div>
+        </div>
+        <div class="pcard plot-card wf-card">
+          <div class="plot"><canvas id="cv-waterfall"></canvas></div>
+          <div id="pane-timeline" class="timeline rec-only"><canvas id="cv-overview" data-tip="The whole recording (time →, frequency ↑). Click to jump."></canvas></div>
+          <div class="plot-foot">
+            <span class="zoom" data-tip="Zoom (also Ctrl + wheel on the spectrum).">
+              <button id="btn-zoom-out" class="mini-btn">&minus;</button>
+              <input id="sl-zoom" type="range" min="0" max="100" step="1" value="0">
+              <button id="btn-zoom-in" class="mini-btn">+</button>
+              <button id="btn-zoom-reset" class="mini-btn" disabled>Full</button>
+              <span class="muted">Zoom <b id="ro-zoom">full span</b></span>
+            </span>
+            <span class="spacer"></span>
+            <span class="muted">Cursor <b id="ro-cursor">–</b></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================= right: selected frequency + actions ================= -->
+      <aside class="side right">
+        <section class="pcard sel-card no-scan">
+          <h4>Selected frequency</h4>
+          <div class="sel-hint muted small">Hover the spectrum, click to select</div>
+          <div class="big-freq" data-tip="The frequency to inspect: Alt+click the spectrum, press Pick then click, use Inspect on a Signals row, or type it."><input id="insp-f" type="number" step="0.0001" placeholder="—"><span class="unit">MHz</span></div>
+          <div class="ctl" data-tip="Width looked at around the frequency. Only signal parts reaching into it are measured. A key fob ~10–25 kHz, airband AM ~8 kHz, FM broadcast ~200 kHz, BLE ~2 MHz.">
+            <span class="k">Width</span>
+            <select id="insp-bw"><option value="2000">2 kHz</option><option value="5000">5 kHz</option><option value="10000">10 kHz</option><option value="20000" selected>20 kHz</option><option value="25000">25 kHz</option><option value="50000">50 kHz</option><option value="100000">100 kHz</option><option value="200000">200 kHz</option><option value="500000">500 kHz</option><option value="1000000">1 MHz</option><option value="2000000">2 MHz</option></select>
+            <button id="insp-pick" class="mini-btn hidden" data-tip="The next click on the spectrum sets the frequency instead of tuning (Alt+click does the same at any time).">Pick</button></div>
+          <div id="sel-info" class="sel-info muted small"></div>
+          <div class="actions">
+            <button id="insp-go" class="action primary" data-tip="Measure now: bandwidth, power, SNR, pulses, frequency levels, hints.">&#128269; Inspect</button>
+            <button id="arm-go" class="action" data-tip="Wait for a burst at this frequency, capture it whole (with pre and post time) and inspect it. Live: from now on; recordings: the next burst after the play position.">&#9201; Wait for burst</button>
+            <button id="btn-tune-sel" class="action live-only" data-tip="Tune the radio to the selected frequency.">&#8982; Tune here</button>
+          </div>
+          <div id="insp-progress" class="progress hidden"><div class="bar"><i></i></div><span class="ptext small"></span></div>
+          <button id="btn-last-insp" class="wide-btn hidden" data-tip="Open the last inspection window again.">&#128202; Show last inspection</button>
+          <button id="arm-cancel" class="wide-btn hidden">Cancel waiting</button>
+          <div id="arm-status" class="small"></div>
+          <details class="mini-fold">
+            <summary>Capture settings</summary>
+            <div class="ctl" data-tip="How much I/Q Inspect measures. Live: fresh samples from now on. Recordings: from the play position."><span class="k">Inspect</span>
+              <select id="insp-secs"><option value="0.5">0.5 s</option><option value="1" selected>1 s</option><option value="2">2 s</option><option value="5">5 s</option></select></div>
+            <div class="ctl" data-tip="Wait for burst: how far over the band's noise the level must rise (two windows in a row, after ≥ 10 ms of quiet). 10 dB rarely triggers on noise."><span class="k">Trigger</span><input id="arm-thr" type="number" min="3" max="40" step="1" value="10" class="num"><span class="u">dB</span></div>
+            <div class="ctl" data-tip="Kept from before the trigger, so the start of the burst is in the capture."><span class="k">Pre</span><input id="arm-pre" type="number" min="0" max="1000" step="10" value="50" class="num"><span class="u">ms</span></div>
+            <div class="ctl" data-tip="The burst is over after this long under the threshold; this quiet time is kept too. Longer than the gaps inside a frame (key fob: 10–20 ms)."><span class="k">Post</span><input id="arm-post" type="number" min="0" max="5000" step="50" value="200" class="num"><span class="u">ms</span></div>
+            <div class="ctl" data-tip="Longest capture after the trigger."><span class="k">Max</span><input id="arm-max" type="number" min="0.05" max="10" step="0.5" value="3" class="num"><span class="u">s</span></div>
+            <div class="ctl live-only" data-tip="Give up if nothing triggers within this time (recordings: searched to the end)."><span class="k">Timeout</span><input id="arm-timeout" type="number" min="1" max="600" step="5" value="30" class="num"><span class="u">s</span></div>
+          </details>
+        </section>
+        <section class="pcard scan-only">
+          <h4>Selected signal</h4>
+          <div id="scan-sel" class="muted small">Click a signal on the spectrum.</div>
+          <div id="scan-actions" class="hidden">
+            <div class="ctl" data-tip="Sample rate of the live view that opens = how much spectrum it shows at once."><span class="k">Live span</span><select id="scan-live-rate" class="sel-rate"></select></div>
+            <button id="btn-go-live" class="action primary" data-tip="Stop the scan and open live mode (with I/Q) tuned to the selected signal.">Open live here</button>
+          </div>
+          <button id="btn-zoom" class="action hidden" data-tip="Rescan only the part on screen, with finer bins.">Scan this range</button>
+        </section>
+        <section class="pcard sig-mini">
+          <h4>Signals <span id="tab-sig-n" class="count"></span></h4>
+          <div id="sig-mini" class="sig-list"></div>
+        </section>
+      </aside>
     </div>
 
-    <!-- Live tuning and gain (live sessions only) -->
-    <div class="toolbar live-only">
-      <button id="btn-rec" class="rec" data-tip="Save everything the HackRF receives, raw (8-bit I/Q), as a SigMF recording. Retunes and gain changes are kept as separate segments.">&#9679; Record</button>
-      <span id="rec-info" class="muted small"></span>
-      <span class="spacer"></span>
-      <button id="btn-check" data-tip="Tries 8 gain settings in about 2 seconds, then suggests the best one for this band and explains the noise floor: how much comes from the antenna and how much from the HackRF itself. Your gains are put back afterwards; Apply uses the suggestion.">Receiver Check</button>
-    </div>
-    <section id="check-panel" class="check live-only hidden"></section>
-    <div class="toolbar live-only">
-      <label data-tip="The frequency you are tuned to (dashed line). Type a value, or click, drag or scroll on the spectrum.">Frequency (MHz) <input id="in-freq" type="number" step="0.1" class="wide-num"></label>
-      <label data-tip="How far one mouse-wheel notch tunes. Hold Shift for 10× finer.">Step
-        <select id="sel-step">
-          <option value="10000">10 kHz</option><option value="100000" selected>100 kHz</option>
-          <option value="1000000">1 MHz</option><option value="10000000">10 MHz</option>
-        </select>
-      </label>
-      <label data-tip="Sample rate = how much spectrum you see at once. On this HackRF 10 and 12.5 MS/s have the flattest floor; at 2 and 4 MS/s its filter can't go below 1.75 MHz, so signals just outside the span fold in near the edges.">Sample rate <select id="sel-rate" class="sel-rate"></select></label>
-      <label data-tip="RF amplifier, +14 dB in front of everything. Helps very weak signals, but overloads easily near strong transmitters. Keep it off unless you need it."><input type="checkbox" id="chk-amp"> Amp +14 dB</label>
-      <label data-tip="LNA (IF) gain, 0–40 dB in 8 dB steps. Set it first: it decides sensitivity. On this HackRF its own front-end noise only takes over above ~25–34 dB of LNA (notebook 02). Lower it if strong signals overload (watch Clipping; FM band: 24 dB).">LNA <select id="sel-lna" class="sel-lna"></select> dB</label>
-      <label data-tip="VGA (baseband) gain, 0–62 dB in 2 dB steps. Set it after the LNA, just high enough that the noise floor clears the ADC floor (about 16–21 dB at LNA 32). More only brings clipping closer.">VGA <input id="rng-vga" type="range" min="0" max="62" step="2"> <b id="vga-val"></b> dB</label>
-      <label data-tip="Automatic gain control. It changes the gain only when the level is clearly wrong: at once if the ADC clips or runs too hot (above −10 dBFS), and only after 2 s if it stays too low (below −35 dBFS). It steps calmly (at most once a second, no stepping up for 10 s after stepping down) and follows the gain rule: LNA first, then VGA. Changing a gain by hand turns it off. The amp stays manual."><input type="checkbox" id="chk-agc"> Auto gain</label>
-      <span id="agc-info" class="muted small"></span>
-      <label data-tip="Tunes the HackRF's oscillator (LO) a little away from your frequency (10 % of the sample rate, at least 100 kHz), so the DC spike at the LO doesn't sit on your signal."><input type="checkbox" id="chk-offset" checked> Offset tuning</label>
-      <label data-tip="The antenna on the HackRF. Saved with recordings and used for the range warning.">Antenna <select id="sel-antenna"></select></label>
-      <span id="ant-warn" class="warn small"></span>
-    </div>
-
-    <div class="readout">
-      <span class="rec-only" data-tip="Position in the recording.">Time <b id="ro-time">0.000 s</b></span>
-      <span class="live-only" data-tip="The frequency you tuned to (dashed line).">Tuned <b id="ro-tuned">–</b></span>
-      <span class="live-only" data-tip="Where the HackRF's oscillator really is; its DC spike sits here. With offset tuning it is a little above your tuned frequency.">LO <b id="ro-lo">–</b></span>
-      <span class="scan-only" data-tip="The range being swept.">Range <b id="ro-range">–</b></span>
-      <span class="scan-only" data-tip="Sweeps completed, and how many per second.">Sweeps <b id="ro-sweeps">–</b></span>
-      <span data-tip="Resolution bandwidth: the noise bandwidth of one FFT bin (scan: the bin width). Floor per bin = noise density + 10·log10(RBW), so a smaller RBW lowers the floor for narrow signals."><span class="no-scan">RBW</span><span class="scan-only">Bin</span> <b id="ro-rbw">–</b></span>
-      <span data-tip="Frequency and level under the mouse.">Cursor <b id="ro-cursor">–</b></span>
-      <span data-tip="Median of all bins: a floor estimate that strong signals barely move. Shown per bin and per Hz (per Hz can be compared across FFT sizes).">Noise floor (median) <b id="ro-floor">–</b></span>
-      <span class="no-scan" data-tip="Total power of the samples relative to full scale. Below −35 dBFS the 8-bit converter barely sees the noise: raise the gain.">ADC level <b id="ro-level">–</b></span>
-      <span class="no-scan" data-tip="Share of samples at full scale. Above 0.1 % lower the gain: clipping creates false signals across the band.">Clipping <b id="ro-clip">–</b></span>
-      <span class="live-only" data-tip="Times the HackRF lost samples because the PC didn't read them in time.">Overflows <b id="ro-ovf">0</b></span>
-      <span id="ro-peak-wrap" class="hidden" data-tip="Highest peak-hold point on screen (the marker).">Peak <b id="ro-peak">–</b></span>
-      <span data-tip="How far you are zoomed in. Ctrl + wheel or a touchpad pinch zooms around the mouse; drag pans.">Zoom <b id="ro-zoom">full span</b></span>
-      <button id="btn-zoom-reset" class="small-btn" disabled data-tip="Back to the whole span.">Reset zoom</button>
-    </div>
-    <p class="muted small scan-only">hackrf_sweep power is per bin, in dB relative to full scale (uncalibrated, like dBFS). Each line is the average of all sweeps since the previous one. There is no ADC level or clipping readout in scan mode: if strong signals look flat-topped, lower the gain. Mouse: wheel zooms, drag pans, click selects a signal.</p>
-    <p class="muted small live-only">Click a signal to tune to it. Drag to move along the band (zoomed in, it pans first and retunes at the edge). Wheel: one step per notch (Shift: 10× finer). Ctrl + wheel or pinch: zoom. The dashed line is your tuned frequency.</p>
-    <p class="muted small rec-only">Wheel or pinch: zoom around the mouse. Drag: pan. Spectrum and waterfall always show the same window.</p>
-
-    <div class="plot">
-      <canvas id="cv-spectrum"></canvas>
-    </div>
-    <div class="plot">
-      <canvas id="cv-waterfall"></canvas>
-    </div>
-    <section id="inspector" class="card inspector hidden">
-      <div class="insp-head">
-        <h2 id="insp-title">Signal Inspector</h2>
+    <!-- ================= results drawer ================= -->
+    <div id="dock" class="dock">
+      <nav class="tabs">
+        <button data-tab="signals" class="active">Signals table</button>
+        <button data-tab="check" class="live-only">Receiver Check</button>
         <span class="spacer"></span>
-        <label class="live-only" data-tip="How long to capture live I/Q for the measurement. Longer catches sparse bursts (key fobs: 2-5 s) and gives steadier numbers.">Capture
-          <select id="insp-secs"><option value="0.5">0.5 s</option><option value="1" selected>1 s</option><option value="2">2 s</option><option value="5">5 s</option></select></label>
-        <button id="insp-again" data-tip="Measure the same signal again.">Inspect again</button>
-        <button id="insp-close" class="small-btn">Close</button>
+        <button id="dock-size" class="mini-btn" data-tip="Taller or shorter.">&#x2922;</button>
+        <button id="dock-hide" class="mini-btn" data-tip="Hide or show this panel.">&#9662;</button>
+      </nav>
+      <div class="dock-body">
+        <section id="pane-signals" class="pane candidates">
+          <div class="pane-head"><span id="cand-info" class="muted small"></span></div>
+          <table class="list" id="cand-table">
+            <thead><tr>
+              <th>#</th><th>Frequency</th>
+              <th data-tip="Widest extent seen at least 3 dB over the floor (narrower than the true occupied bandwidth for weak wide signals).">Width</th>
+              <th data-tip="Strongest bin over the local floor: now / highest seen.">SNR now / max</th>
+              <th data-tip="Share of frames in which it was detected. 100 % = always on; low = bursts.">On</th>
+              <th>First seen</th><th>Last seen</th>
+              <th data-tip="Seen in an earlier session? 'new' = never before; otherwise the first date and how many earlier sessions.">History</th>
+              <th></th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <p class="muted small" id="cand-empty">No signals yet.</p>
+        </section>
+        <section id="check-panel" class="pane check hidden"><p class="muted">Press <b>Receiver Check</b> in the Gain card.</p></section>
       </div>
-      <div id="insp-msg" class="muted small"></div>
-      <div id="insp-metrics" class="insp-metrics"></div>
-      <div id="insp-notes" class="muted small"></div>
-      <div id="insp-history" class="insp-history"></div>
-      <div class="insp-views">
-        <div><div class="vt" data-tip="Spectrum of the channel cut out around the signal (dBFS/Hz). Dashed: the noise level; shaded: the 99 % occupied bandwidth.">Spectrum</div><canvas id="iv-spec"></canvas></div>
-        <div><div class="vt" data-tip="How the signal's spectrum changes over the capture (time down, frequency across).">Spectrogram</div><canvas id="iv-sgram"></canvas></div>
-        <div><div class="vt" data-tip="Power in the signal's own band over time. Dashed: the burst threshold (noise + 6 dB). Bursts, their lengths and gaps come from this.">Envelope</div><canvas id="iv-env"></canvas></div>
-        <div><div class="vt" data-tip="The raw I (green) and Q (blue) samples of the channel, from the first burst on.">I / Q</div><canvas id="iv-iq"></canvas></div>
-        <div><div class="vt" data-tip="Frequency of the signal at each moment, relative to its centre: FM shows the audio waveform, FSK jumps between levels, a tone is flat.">Instantaneous frequency</div><canvas id="iv-if"></canvas></div>
-        <div><div class="vt" data-tip="Symbols of a digital phase/amplitude signal (PSK, QAM) after frequency and timing correction. Only shown when a symbol rate is found; FM/FSK have none.">Constellation</div><canvas id="iv-const"></canvas></div>
-      </div>
-    </section>
-    <section class="card candidates">
-      <h2>Signals <span id="cand-info" class="muted small"></span></h2>
-      <table class="list" id="cand-table">
-        <thead><tr>
-          <th data-tip="Track number: stays the same while the signal is followed, also across short gaps.">#</th>
-          <th data-tip="Centre frequency (power-weighted, smoothed over time).">Frequency</th>
-          <th data-tip="Widest extent seen where the signal stands at least the edge threshold (3 dB) over the floor. For weak wide signals this is narrower than the true occupied bandwidth.">Width</th>
-          <th data-tip="How far the strongest bin stands over the local floor: now / highest seen.">SNR now / max</th>
-          <th data-tip="Share of the frames (with this frequency in view) in which it was detected. 100 % = always on; low = bursts.">On</th>
-          <th data-tip="When it was first and last detected (recordings: time in the recording).">First seen</th><th>Last seen</th>
-          <th data-tip="Seen in an earlier session? 'new' = never before (by the detector or an inspection); otherwise the first date it was ever seen and in how many earlier sessions. Matched by frequency and width; simulated and real data are kept apart.">History</th>
-          <th></th><th></th></tr></thead>
-        <tbody></tbody>
-      </table>
-      <p class="muted small" id="cand-empty">No signals yet.</p>
-    </section>
-    <div class="plot timeline rec-only">
-      <div class="muted small">Whole recording (time →, frequency ↑). Click to jump.</div>
-      <canvas id="cv-overview"></canvas>
     </div>
   </main>
+
+  <!-- Inspection window: opens over the screen when a measurement is ready -->
+  <div id="insp-modal" class="modal hidden">
+    <div class="modal-box">
+      <header class="modal-head">
+        <div class="mh-title"><h3 id="insp-title">Signal Inspector</h3><div id="insp-msg" class="muted small"></div></div>
+        <span class="spacer"></span>
+        <button id="insp-redo" class="mini-btn" data-tip="Measure the same frequency again.">&#8635; Inspect again</button>
+        <button id="insp-close" class="mini-btn" data-tip="Close (Esc). Reopen with Show last inspection.">&#10005; Close</button>
+      </header>
+      <div class="modal-body">
+        <aside class="insp-summary">
+          <div class="sum-t">Measurements</div>
+          <div id="insp-metrics" class="insp-metrics"></div>
+          <div class="sum-t">Hints</div>
+          <div id="insp-hints" class="insp-hints"></div>
+          <details class="fold"><summary>Notes</summary><div id="insp-notes" class="muted small"></div></details>
+        </aside>
+        <section class="insp-plots">
+          <div class="tz-bar">
+            <span data-tip="Envelope, I/Q and instantaneous frequency share one time axis: wheel zooms, drag pans, double-click resets.">Time: <b id="tz-info"></b></span>
+            <button id="tz-reset" class="mini-btn">Reset zoom</button>
+            <span class="spacer"></span>
+            <button id="plots-all" class="mini-btn hidden">&#8592; All plots</button>
+          </div>
+          <div id="insp-views" class="insp-views">
+            <div data-plot="iv-env"><div class="vt">Envelope <button class="expand mini-btn" data-tip="Open this plot full size.">&#x2922;</button></div><canvas id="iv-env"></canvas></div>
+            <div data-plot="iv-if"><div class="vt">Instantaneous frequency <button class="expand mini-btn" data-tip="Open this plot full size.">&#x2922;</button></div><canvas id="iv-if"></canvas></div>
+            <div data-plot="iv-iq"><div class="vt">I / Q <button class="expand mini-btn" data-tip="Open this plot full size.">&#x2922;</button></div><canvas id="iv-iq"></canvas></div>
+            <div data-plot="iv-spec"><div class="vt">Spectrum <button class="expand mini-btn" data-tip="Open this plot full size.">&#x2922;</button></div><canvas id="iv-spec"></canvas></div>
+            <div data-plot="iv-sgram"><div class="vt">Spectrogram <button class="expand mini-btn" data-tip="Open this plot full size.">&#x2922;</button></div><canvas id="iv-sgram"></canvas></div>
+            <div data-plot="iv-const"><div class="vt">Constellation <button class="expand mini-btn" data-tip="Open this plot full size.">&#x2922;</button></div><canvas id="iv-const"></canvas></div>
+          </div>
+          <details class="fold hist-fold" open><summary>History of this signal</summary><div id="insp-history" class="insp-history"></div></details>
+        </section>
+      </div>
+    </div>
+  </div>
+  <section id="inspector" class="hidden"></section>
   <div id="tip" class="tip hidden"></div>
 
   <script src="/static/app.js"></script>

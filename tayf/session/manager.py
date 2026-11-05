@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import threading
 import time
+from datetime import timedelta
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -14,10 +15,11 @@ import numpy as np
 
 from ..core.models import IQBlock, SpectrumFrame, SweepFrame, utc_now
 from ..core.models import ReceiverSettings
-from ..core.sigmf_io import SigMFRecording, write_recording
+from ..core.sigmf_io import SigMFRecording, to_complex, write_recording
 from ..dsp.dc import remove_dc
 from ..dsp.detect import DetectorConfig, detect, shape_for
-from ..dsp.inspect import inspect as inspect_signal
+from ..dsp.inspect import inspect as inspect_signal, time_views
+from ..dsp.trigger import BurstTrigger, TriggerConfig
 from ..dsp.track import Tracker
 from ..dsp.health import measure_health
 from ..dsp.spectrum import overview_rows, spectrum_frame
@@ -78,6 +80,9 @@ class SessionManager:
         self._profile: dict | None = None
         self._shape_cache: dict = {}
         self.last_inspection: dict | None = None
+        self._series: dict[str, dict] = {}       # full-resolution time series of recent inspections (zoom)
+        self._n_insp = 0
+        self.arm_job: dict | None = None         # triggered capture (Arm capture)
         self.active: ActiveSession | None = None
         self.health: dict = {}
         self.rev = 0                    # bumps on every change, so paused views refresh
@@ -141,6 +146,7 @@ class SessionManager:
         return source
 
     def close(self) -> None:
+        self.disarm()
         with self._lock:
             if self.active:
                 if self.active.mode == "live":
@@ -239,32 +245,204 @@ class SessionManager:
                 raise ValueError("Give a track or a frequency")
             bw_hz = max(bw_hz or 10e3, 1e3)
             src, mode, settings = a.source, a.mode, a.source.settings
+            self._check_in_span(f_hz, bw_hz, settings.center_freq_hz, settings.sample_rate_hz)
             if mode == "recording":
                 fs = settings.sample_rate_hz
                 t0 = max(0.0, min(src.position_s, src.duration_s - seconds))
                 block = src.read_at(t0, int(seconds * fs))
         if mode == "live":
             block = src.capture(seconds)
-        off = f_hz - block.center_freq_hz
-        half = block.sample_rate_hz / 2
-        if abs(off) + bw_hz / 2 > 0.9 * half:
+        return self._measure(a, block, f_hz, bw_hz, settings, track_id, track, save)
+
+    @staticmethod
+    def _check_in_span(f_hz: float, bw_hz: float, center_hz: float, fs: float) -> None:
+        if abs(f_hz - center_hz) + bw_hz / 2 > 0.9 * fs / 2:
             raise RuntimeError(f"{f_hz / 1e6:.4f} MHz is outside (or at the edge of) the current span: tune to it first")
+
+    def _measure(self, a: ActiveSession, block: IQBlock, f_hz: float, bw_hz: float, settings, track_id=None,
+                 track=None, save: bool = True, extra: dict | None = None) -> dict:
+        """Run the Signal Inspector on a block of I/Q, keep its time series for zooming,
+        and save it (only if a signal was found: noise is not an observation)."""
+        self._check_in_span(f_hz, bw_hz, block.center_freq_hz, block.sample_rate_hz)
         x = remove_dc(block.samples)
-        ins = inspect_signal(x, block.sample_rate_hz, off, bw_hz, f_tuned_hz=block.center_freq_hz)
+        ins = inspect_signal(x, block.sample_rate_hz, f_hz - block.center_freq_hz, bw_hz,
+                             f_tuned_hz=block.center_freq_hz)
         r = ins.to_dict()
-        r.update({"track_id": track_id, "requested_hz": f_hz, "mode": mode, "time": block.start_time.isoformat(),
-                  "settings": settings.to_dict(), "track": track})
-        if save:
+        with self._lock:
+            self._n_insp += 1
+            key = f"i{self._n_insp}"
+            self._series[key] = ins.series
+            for old in list(self._series)[:-4]:          # keep the last few (memory)
+                del self._series[old]
+        r.update({"track_id": track_id, "requested_hz": f_hz, "requested_bw_hz": bw_hz, "mode": a.mode,
+                  "time": block.start_time.isoformat(), "settings": settings.to_dict(), "track": track,
+                  "series_key": key, **(extra or {})})
+        if save and ins.signal_found:
             r.update(self._save_observation(a, r, ins, block.start_time))
+        else:
+            r.update({"observation_id": None, "history": None})
         with self._lock:
             self.last_inspection = r
         return r
+
+    def inspect_view(self, key: str, t0_ms: float, t1_ms: float) -> dict:
+        """Envelope, I/Q and instantaneous frequency of a recent inspection between t0 and t1 (zoom)."""
+        with self._lock:
+            series = self._series.get(key)
+        if series is None:
+            raise KeyError("That inspection is no longer in memory: inspect again")
+        return time_views(series, t0_ms / 1e3, t1_ms / 1e3)
+
+    # --- triggered capture (Arm capture) -------------------------------------
+    def arm(self, f_hz: float, bw_hz: float = 20e3, threshold_db: float = 10.0, pre_ms: float = 50.0,
+            post_ms: float = 200.0, max_s: float = 3.0, timeout_s: float = 30.0) -> dict:
+        """Wait for a burst at f_hz (live: from now on; recordings: searching forward from
+        the play position), capture it with pre/post time and inspect it. Runs in the
+        background; arm_status() reports progress and the result."""
+        if not (0 <= pre_ms <= 1000 and 0 <= post_ms <= 5000 and 0.01 <= max_s <= 10 and 1 <= timeout_s <= 600):
+            raise ValueError("pre 0-1000 ms, post 0-5000 ms, max 0.01-10 s, timeout 1-600 s")
+        with self._lock:
+            a = self._require()
+            if a.mode == "scan":
+                raise RuntimeError("A scan has no I/Q: open live first")
+            if self.arm_job and self.arm_job["status"]["state"] in ("learning", "armed", "capturing", "measuring"):
+                raise RuntimeError("Already armed: cancel first")
+            settings = a.source.settings
+            bw_hz = max(bw_hz, 1e3)
+            self._check_in_span(f_hz, bw_hz, settings.center_freq_hz, settings.sample_rate_hz)
+            fs = settings.sample_rate_hz
+            if max_s * fs > 100e6:
+                raise ValueError(f"At {fs / 1e6:g} MS/s at most {100e6 / fs:.0f} s can be captured")
+            cfg = TriggerConfig(f_hz - settings.center_freq_hz, bw_hz, threshold_db, pre_ms / 1e3, post_ms / 1e3, max_s)
+            trig = BurstTrigger(fs, cfg)
+            job = {"f_hz": f_hz, "bw_hz": bw_hz, "cancel": threading.Event(), "trigger": trig, "result": None,
+                   "error": None, "started": time.monotonic(), "timeout_s": timeout_s, "mode": a.mode,
+                   "status": {"state": "learning"}}
+            self.arm_job = job
+        target = self._arm_live if a.mode == "live" else self._arm_recording
+        threading.Thread(target=self._arm_run, args=(a, job, target), name="arm-capture", daemon=True).start()
+        return self.arm_status()
+
+    def _arm_run(self, a: ActiveSession, job: dict, target) -> None:
+        try:
+            block = target(a, job)
+            if block is None:
+                return
+            job["status"] = {**job["trigger"].status(), "state": "measuring"}
+            t = job["trigger"]
+            extra = {"trigger": {"threshold_db": t.cfg.threshold_db, "peak_db": round(t.peak_db, 1),
+                                 "pre_ms": round(1e3 * (t.trigger_index - t.start_index) / t.fs, 1),
+                                 "length_ms": round(1e3 * (t.end_index - t.start_index) / t.fs, 1),
+                                 "ignored": t.ignored, "waited_s": round(job.get("waited_s", 0), 2),
+                                 "at_s": job.get("at_s")}}
+            job["result"] = self._measure(a, block, job["f_hz"], job["bw_hz"], a.source.settings, extra=extra)
+            job["status"] = {**t.status(), "state": "done"}
+        except Exception as e:                                       # reported to the dashboard
+            job["error"] = str(e)
+            job["status"] = {**job["trigger"].status(), "state": "error"}
+
+    def _arm_live(self, a: ActiveSession, job: dict) -> IQBlock | None:
+        """Follow the radio's stream (like LiveSource.capture), feed the trigger, keep raw
+        chunks back to the pre-trigger time, return the captured burst."""
+        src: LiveSource = a.source
+        trig: BurstTrigger = job["trigger"]
+        fs = src.sample_rate_hz
+        keep = int(trig.cfg.pre_s * fs) + 2 * trig.W
+        chunks: list[tuple[int, np.ndarray]] = []                      # (stream index, raw int8)
+        pos = valid = None
+        while True:
+            if job["cancel"].is_set():
+                job["status"] = {**trig.status(), "state": "cancelled"}
+                return None
+            if trig.state in ("learning", "armed") and time.monotonic() - job["started"] > job["timeout_s"]:
+                job["status"] = {**trig.status(), "state": "timeout"}
+                return None
+            time.sleep(0.02)
+            with src._lock:
+                if src.sample_rate_hz != fs or (valid is not None and src._valid_from != valid):
+                    raise RuntimeError("The radio was retuned or its gain/rate changed while armed: arm again")
+                if pos is None:
+                    valid = src._valid_from
+                    pos = pos0 = max(src._total, valid)
+                    lo, t_start = src.lo_hz, utc_now()
+                    continue
+                end = src._total
+                if end - pos > src._size:
+                    raise RuntimeError("The capture fell behind the radio (PC too busy)")
+                raw = src._copy(pos, end) if end > pos else None
+            if raw is None:
+                continue
+            chunks.append((pos, raw))
+            state = trig.feed(to_complex(raw, "ci8"), pos)
+            pos = end
+            job["status"] = trig.status()
+            if state == "done":
+                break
+            if state in ("learning", "armed"):                         # rolling pre-trigger buffer
+                while len(chunks) > 1 and chunks[1][0] <= pos - keep:
+                    chunks.pop(0)
+        job["waited_s"] = time.monotonic() - job["started"]
+        first = chunks[0][0]
+        raw = np.concatenate([c for _, c in chunks])
+        a0 = max(trig.start_index, first)
+        x = to_complex(raw[2 * (a0 - first): 2 * (trig.end_index - first)], "ci8")
+        start_time = t_start + timedelta(seconds=(a0 - pos0) / fs)
+        return IQBlock(x, fs, lo, start_time, a0)
+
+    def _arm_recording(self, a: ActiveSession, job: dict) -> IQBlock | None:
+        """Search the recording forward from the play position for the next burst."""
+        src = a.source
+        trig: BurstTrigger = job["trigger"]
+        fs = src.settings.sample_rate_hz
+        start = int(src.position_s * fs)
+        total = int(src.duration_s * fs)
+        step = int(0.1 * fs)
+        pos = start
+        while pos < total:
+            if job["cancel"].is_set():
+                job["status"] = {**trig.status(), "state": "cancelled"}
+                return None
+            n = min(step, total - pos)
+            b = src.recording.read(pos, n)
+            if b.center_freq_hz != src.recording.read(start, 1).center_freq_hz:
+                raise RuntimeError("The recording was retuned before a burst came")
+            state = trig.feed(b.samples, pos)
+            job["status"] = {**trig.status(), "searched_s": round((pos + n - start) / fs, 2)}
+            pos += n
+            if state == "done":
+                break
+        if trig.state != "done":
+            if trig.state == "capturing":                              # burst runs to the end of the file
+                trig.end_index, trig.state = total, "done"
+            else:
+                job["status"] = {**trig.status(), "state": "timeout", "searched_s": round((total - start) / fs, 2)}
+                job["error"] = "No burst until the end of the recording"
+                return None
+        job["at_s"] = round(trig.trigger_index / fs, 4)
+        return src.recording.read(trig.start_index, trig.end_index - trig.start_index)
+
+    def arm_status(self) -> dict:
+        job = self.arm_job
+        if job is None:
+            return {"state": "idle"}
+        st = {**job["status"], "f_hz": job["f_hz"], "bw_hz": job["bw_hz"], "mode": job["mode"],
+              "elapsed_s": round(time.monotonic() - job["started"], 1), "timeout_s": job["timeout_s"],
+              "error": job["error"]}
+        if job["result"] is not None:
+            st["result"] = job["result"]
+        return st
+
+    def disarm(self) -> dict:
+        job = self.arm_job
+        if job:
+            job["cancel"].set()
+        return self.arm_status()
 
     def _save_observation(self, a: ActiveSession, r: dict, ins, start_time) -> dict:
         """Save an inspection (D7: the full observation plus its I/Q) and match it to
         history. The I/Q saved is the signal's narrow channel (complex float32, centred
         on the requested frequency), small enough to keep and what the classifier will use."""
-        m = {k: v for k, v in r.items() if k not in ("views", "track", "settings")}
+        m = {k: v for k, v in r.items() if k not in ("views", "track", "settings", "series_key")}
         settings = r["settings"]
         health = self.health if a.mode == "live" else None
         oid, hist = self.store.save_observation(a.id, self._origin(a), m, settings, health)
