@@ -86,7 +86,7 @@ class InspectIn(BaseModel):
     f_hz: float | None = None           # a frequency (and width) to look at
     bw_hz: float | None = None
     seconds: float = 1.0                # live: how long to capture
-    save: bool = True                   # save the observation + its I/Q and match it to history
+    save: bool = False                  # also keep it permanently right away (default: session history only)
 
 
 class ArmIn(BaseModel):
@@ -152,6 +152,15 @@ def create_app(data_dir: str | Path = "data") -> FastAPI:
     app.state.store, app.state.manager = store, manager
 
     # --- pages ----------------------------------------------------------
+    # The dashboard files change while the app is developed: tell the browser to check for a
+    # new version every time (otherwise an old app.js can hide new buttons until a hard reload).
+    @app.middleware("http")
+    async def no_stale_pages(request, call_next):
+        response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
     @app.get("/", include_in_schema=False)
     def index():
         return FileResponse(WEB_DIR / "index.html")
@@ -210,10 +219,12 @@ def create_app(data_dir: str | Path = "data") -> FastAPI:
         """default: tone + WBFM + OOK at 100 MHz; am: AM at 120.700 MHz (1 kHz tone, 60 % depth)."""
         if scene == "am":
             meta = synth.write_am(rec_dir / "synthetic_am")
+        elif scene == "wifi":
+            meta = synth.write_wifi(rec_dir / "synthetic_wifi")
         elif scene == "default":
             meta = synth.write_scene(rec_dir / "synthetic_scene")
         else:
-            raise HTTPException(400, "scene must be 'default' or 'am'")
+            raise HTTPException(400, "scene must be 'default', 'am' or 'wifi'")
         return {"id": store.add_recording(SigMFRecording.open(meta))}
 
     # --- session --------------------------------------------------------
@@ -323,6 +334,28 @@ def create_app(data_dir: str | Path = "data") -> FastAPI:
             raise HTTPException(400, str(e))
         except RuntimeError as e:
             raise HTTPException(409, str(e))
+
+    @app.get("/api/session/inspections")
+    def inspections():
+        """This session's inspections (kept until the session ends unless saved)."""
+        return manager.inspections()
+
+    @app.get("/api/session/inspections/{key}")
+    def inspection(key: str):
+        try:
+            return manager.inspection(key)
+        except KeyError as e:
+            raise HTTPException(404, str(e).strip("'"))
+
+    @app.post("/api/session/inspections/{key}/save")
+    def save_inspection(key: str, body: dict | None = None):
+        """Keep this inspection permanently (observation + I/Q, matched to history)."""
+        try:
+            return manager.save_inspection(key, (body or {}).get("note"))
+        except KeyError as e:
+            raise HTTPException(404, str(e).strip("'"))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
 
     @app.get("/api/session/inspect/view")
     def inspect_view(key: str, t0_ms: float, t1_ms: float):

@@ -66,7 +66,12 @@ class SessionManager:
         self.checking = False                   # a Receiver Check is changing the gains
         self.agc: AGC | None = None             # automatic gain control (live), None = off
         self.profile_dir = self.recordings_dir.parent / "receiver"
-        self.obs_dir = self.recordings_dir.parent / "observations"   # I/Q of inspected signals
+        self.obs_dir = self.recordings_dir.parent / "observations"   # I/Q of SAVED observations
+        # Inspections of the current session: kept (with their I/Q in a temporary folder)
+        # until the session ends; the user saves the ones worth keeping.
+        self.tmp_dir = self.recordings_dir.parent / "session_iq"
+        self._insp: dict[str, dict] = {}                  # key -> {"r", "iq", "health", "session", ...}
+        self._clear_tmp()
         # Detection (Phase 3): detector + tracker run on every displayed frame
         self.detect_on = True
         self.det_cfg = DetectorConfig()
@@ -154,6 +159,7 @@ class SessionManager:
                 self.active.source.close()
                 self.store.end_session(self.active.id)
                 self._end_tracks(self.active)
+                self._drop_unsaved()
                 self.active = None
                 self.health = {}
                 self.agc = None
@@ -224,7 +230,7 @@ class SessionManager:
 
     # --- Signal Inspector ---------------------------------------------------
     def inspect(self, track_id: int | None = None, f_hz: float | None = None, bw_hz: float | None = None,
-                seconds: float = 1.0, save: bool = True) -> dict:
+                seconds: float = 1.0, save: bool = False) -> dict:
         """Take I/Q around a signal (live: `seconds` of fresh reception; recordings: at
         the play position) and measure it (tayf.dsp.inspect). Runs without holding the
         session lock during the capture, so the display keeps going."""
@@ -245,7 +251,7 @@ class SessionManager:
                 raise ValueError("Give a track or a frequency")
             bw_hz = max(bw_hz or 10e3, 1e3)
             src, mode, settings = a.source, a.mode, a.source.settings
-            self._check_in_span(f_hz, bw_hz, settings.center_freq_hz, settings.sample_rate_hz)
+            bw_hz = self._check_in_span(f_hz, bw_hz, settings.center_freq_hz, settings.sample_rate_hz)
             if mode == "recording":
                 fs = settings.sample_rate_hz
                 t0 = max(0.0, min(src.position_s, src.duration_s - seconds))
@@ -255,15 +261,20 @@ class SessionManager:
         return self._measure(a, block, f_hz, bw_hz, settings, track_id, track, save)
 
     @staticmethod
-    def _check_in_span(f_hz: float, bw_hz: float, center_hz: float, fs: float) -> None:
-        if abs(f_hz - center_hz) + bw_hz / 2 > 0.9 * fs / 2:
-            raise RuntimeError(f"{f_hz / 1e6:.4f} MHz is outside (or at the edge of) the current span: tune to it first")
+    def _check_in_span(f_hz: float, bw_hz: float, center_hz: float, fs: float) -> float:
+        """The centre must lie in the captured span; a band reaching past its edge is still
+        inspected (wide signals: Wi-Fi, LTE), the Inspector then warns that only part was seen.
+        Returns the width clamped to the span."""
+        if abs(f_hz - center_hz) > 0.45 * fs:
+            raise RuntimeError(f"{f_hz / 1e6:.4f} MHz is outside the current span: tune to it first")
+        return min(bw_hz, 0.9 * fs)
 
     def _measure(self, a: ActiveSession, block: IQBlock, f_hz: float, bw_hz: float, settings, track_id=None,
-                 track=None, save: bool = True, extra: dict | None = None) -> dict:
-        """Run the Signal Inspector on a block of I/Q, keep its time series for zooming,
-        and save it (only if a signal was found: noise is not an observation)."""
-        self._check_in_span(f_hz, bw_hz, block.center_freq_hz, block.sample_rate_hz)
+                 track=None, save: bool = False, extra: dict | None = None) -> dict:
+        """Run the Signal Inspector on a block of I/Q and keep the result in this session's
+        history (with its time series for zooming and its I/Q in a temporary folder). It is
+        saved permanently only on request (save_inspection), and only if a signal was found."""
+        bw_hz = self._check_in_span(f_hz, bw_hz, block.center_freq_hz, block.sample_rate_hz)
         x = remove_dc(block.samples)
         ins = inspect_signal(x, block.sample_rate_hz, f_hz - block.center_freq_hz, bw_hz,
                              f_tuned_hz=block.center_freq_hz)
@@ -277,13 +288,97 @@ class SessionManager:
         r.update({"track_id": track_id, "requested_hz": f_hz, "requested_bw_hz": bw_hz, "mode": a.mode,
                   "time": block.start_time.isoformat(), "settings": settings.to_dict(), "track": track,
                   "series_key": key, **(extra or {})})
-        if save and ins.signal_found:
-            r.update(self._save_observation(a, r, ins, block.start_time))
-        else:
-            r.update({"observation_id": None, "history": None})
+        r.update({"observation_id": None, "saved": False, "history": None, "iq_path": None})
+        entry = {"r": r, "iq": None, "health": self.health if a.mode == "live" else None,
+                 "session": a.id, "origin": self._origin(a)}
+        if ins.signal_found:
+            # history as it WOULD be (nothing written yet) + the I/Q kept until the session ends
+            m = {k: v for k, v in r.items() if k not in ("views", "track", "settings", "series_key", "history")}
+            r["history"] = self.store.preview_history(entry["origin"], m, r["settings"])
+            entry["iq"] = self._write_iq(self.tmp_dir / f"insp_{a.id}_{key}", ins, block.start_time, a.mode)
         with self._lock:
+            self._insp[key] = entry
+            for old in [k for k, e in self._insp.items() if not e["r"].get("saved")][:-30]:
+                self._forget(old)                             # at most 30 unsaved per session
             self.last_inspection = r
+        if save and ins.signal_found:                    # API option: keep it right away
+            r.update(self.save_inspection(key))
         return r
+
+    @staticmethod
+    def _write_iq(base, ins, start_time, mode: str):
+        s = ReceiverSettings(center_freq_hz=ins.channel_center_hz, sample_rate_hz=ins.fs_channel_hz)
+        return write_recording(base, ins.channel, s, "cf32_le", start_time,
+                               f"Tayf inspection: {ins.f_center_hz / 1e6:.4f} MHz, OBW {ins.obw_hz / 1e3:.1f} kHz, "
+                               f"SNR {ins.snr_db:.1f} dB ({mode})")
+
+    def inspections(self) -> list[dict]:
+        """This session's inspections, newest first (light: no plots)."""
+        with self._lock:
+            a = self.active
+            rows = [(k, e) for k, e in self._insp.items() if a is not None and e["session"] == a.id]
+        out = []
+        for k, e in reversed(rows):
+            r = e["r"]
+            out.append({"key": k, "time": r["time"], "f_hz": r["f_center_hz"] if r["signal_found"] else r["requested_hz"],
+                        "obw_hz": r["obw_hz"], "snr_db": r["snr_db"], "found": r["signal_found"],
+                        "activity": None if not r["signal_found"] else ("continuous" if r["bursts"]["continuous"] else
+                                    f"{r['bursts']['count']} {r['bursts'].get('unit', 'pulse')}s"),
+                        "hint": r["hints"][0]["value"] if r["hints"] else None, "saved": r.get("saved", False),
+                        "observation_id": r.get("observation_id"),
+                        "status": (r.get("history") or {}).get("status"), "trigger": bool(r.get("trigger"))})
+        return out
+
+    def inspection(self, key: str) -> dict:
+        with self._lock:
+            e = self._insp.get(key)
+        if e is None:
+            raise KeyError("No such inspection in this session")
+        return e["r"]
+
+    def save_inspection(self, key: str, note: str | None = None) -> dict:
+        """Keep an inspection permanently: observation in the database (matched to its signal
+        profile: new / known / changed) and its I/Q moved to data/observations."""
+        with self._lock:
+            e = self._insp.get(key)
+        if e is None:
+            raise KeyError("No such inspection in this session (it ends with the session)")
+        r = e["r"]
+        if r.get("saved"):
+            return {"observation_id": r["observation_id"], "iq_path": r["iq_path"], "history": r["history"], "saved": True}
+        if not r["signal_found"] or e["iq"] is None:
+            raise ValueError("Nothing to save: no signal was found in this inspection")
+        m = {k: v for k, v in r.items() if k not in ("views", "track", "settings", "series_key", "history",
+                                                     "observation_id", "saved", "iq_path")}
+        if note:
+            m["note"] = note
+        oid, hist = self.store.save_observation(e["session"], e["origin"], m, r["settings"], e["health"])
+        src = SigMFRecording.open(e["iq"]).meta_path
+        dst = self.obs_dir / f"obs_{oid:05d}_{r['requested_hz'] / 1e3:.0f}kHz"
+        self.obs_dir.mkdir(parents=True, exist_ok=True)
+        for ext in (".sigmf-data", ".sigmf-meta"):
+            src.with_suffix(ext).replace(dst.with_suffix(ext))
+        meta = dst.with_suffix(".sigmf-meta")
+        self.store.set_observation_iq(oid, str(meta.resolve()))
+        r.update({"observation_id": oid, "saved": True, "iq_path": str(meta), "history": {**hist, "saved": True}})
+        e["iq"] = meta
+        return {"observation_id": oid, "iq_path": str(meta), "history": r["history"], "saved": True}
+
+    def _forget(self, key: str) -> None:
+        e = self._insp.pop(key, None)
+        if e and e["iq"] is not None and not e["r"].get("saved"):
+            for ext in (".sigmf-data", ".sigmf-meta"):
+                Path(e["iq"]).with_suffix(ext).unlink(missing_ok=True)
+
+    def _drop_unsaved(self) -> None:
+        for k in list(self._insp):
+            self._forget(k)
+
+    def _clear_tmp(self) -> None:
+        """Unsaved inspections from an earlier run (the app was closed mid-session)."""
+        if self.tmp_dir.exists():
+            for f in self.tmp_dir.glob("insp_*"):
+                f.unlink(missing_ok=True)
 
     def inspect_view(self, key: str, t0_ms: float, t1_ms: float) -> dict:
         """Envelope, I/Q and instantaneous frequency of a recent inspection between t0 and t1 (zoom)."""
@@ -309,7 +404,7 @@ class SessionManager:
                 raise RuntimeError("Already armed: cancel first")
             settings = a.source.settings
             bw_hz = max(bw_hz, 1e3)
-            self._check_in_span(f_hz, bw_hz, settings.center_freq_hz, settings.sample_rate_hz)
+            bw_hz = self._check_in_span(f_hz, bw_hz, settings.center_freq_hz, settings.sample_rate_hz)
             fs = settings.sample_rate_hz
             if max_s * fs > 100e6:
                 raise ValueError(f"At {fs / 1e6:g} MS/s at most {100e6 / fs:.0f} s can be captured")
@@ -437,23 +532,6 @@ class SessionManager:
         if job:
             job["cancel"].set()
         return self.arm_status()
-
-    def _save_observation(self, a: ActiveSession, r: dict, ins, start_time) -> dict:
-        """Save an inspection (D7: the full observation plus its I/Q) and match it to
-        history. The I/Q saved is the signal's narrow channel (complex float32, centred
-        on the requested frequency), small enough to keep and what the classifier will use."""
-        m = {k: v for k, v in r.items() if k not in ("views", "track", "settings", "series_key")}
-        settings = r["settings"]
-        health = self.health if a.mode == "live" else None
-        oid, hist = self.store.save_observation(a.id, self._origin(a), m, settings, health)
-        s = ReceiverSettings(**{**settings, "center_freq_hz": ins.channel_center_hz,
-                                "sample_rate_hz": ins.fs_channel_hz})
-        base = self.obs_dir / f"obs_{oid:05d}_{ins.channel_center_hz / 1e3:.0f}kHz"
-        meta = write_recording(base, ins.channel, s, "cf32_le", start_time,
-                               f"Tayf observation #{oid}: {ins.f_center_hz / 1e6:.4f} MHz, "
-                               f"OBW {ins.obw_hz / 1e3:.1f} kHz, SNR {ins.snr_db:.1f} dB ({a.mode})")
-        self.store.set_observation_iq(oid, str(meta.resolve()))
-        return {"observation_id": oid, "iq_path": str(meta), "history": hist}
 
     def history(self, f_hz: float, bw_hz: float) -> dict:
         """What is known about a signal (without inspecting it)."""

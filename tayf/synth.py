@@ -132,3 +132,66 @@ def write_am(path: str | Path, datatype: str = "ci8") -> Path:
     return write_recording(path, generate(scene, signals), settings, datatype, utc_now(),
                            description="Synthetic AM: 120.700 MHz carrier, 1 kHz tone, 60 % depth, in noise",
                            annotations=annotations(scene, signals))
+
+
+# ---------------------------------------------------------------- Wi-Fi-like OFDM
+def ofdm_packets(fs: float, duration_s: float, seed: int = 3, n_fft: int = 64, used: int = 26,
+                 cp: int = 16, sym_rate_fs: float = 20e6, packet_ms=(0.1, 2.0), gap_ms=(0.2, 3.0)):
+    """Wi-Fi-like OFDM bursts at baseband (802.11a/g numerology): 64-point FFT at 20 MS/s,
+    subcarriers -26..26 without DC (52 used, 312.5 kHz apart, ~16.6 MHz occupied), 16-sample
+    cyclic prefix (4 us symbols), random QPSK data, packets of random length with random gaps.
+    Returns (complex baseband at fs with unit power while on, on-mask, list of (start_s, end_s))."""
+    rng = np.random.default_rng(seed)
+    n_total = int(duration_s * fs)
+    out = np.zeros(n_total, np.complex64)
+    mask = np.zeros(n_total, bool)
+    bins = np.r_[np.arange(1, used + 1), np.arange(n_fft - used, n_fft)]
+    packets = []
+    t = rng.uniform(*gap_ms) / 1e3
+    while t < duration_s:
+        n_sym = max(2, int(rng.uniform(*packet_ms) / 1e3 / ((n_fft + cp) / sym_rate_fs)))
+        X = np.zeros((n_sym, n_fft), complex)
+        X[:, bins] = (rng.choice([-1, 1], (n_sym, len(bins))) + 1j * rng.choice([-1, 1], (n_sym, len(bins)))) / np.sqrt(2)
+        x = np.fft.ifft(X, axis=1) * np.sqrt(n_fft / len(bins)) * np.sqrt(n_fft)
+        x = np.hstack([x[:, -cp:], x]).ravel()                      # cyclic prefix
+        if fs != sym_rate_fs:                                       # to the recording's rate
+            from fractions import Fraction
+            from scipy import signal as sps
+            fr = Fraction(fs / sym_rate_fs).limit_denominator(100)
+            x = sps.resample_poly(x, fr.numerator, fr.denominator)
+        a = int(t * fs)
+        b = min(n_total, a + len(x))
+        if a >= n_total:
+            break
+        out[a:b] = x[:b - a]
+        mask[a:b] = True
+        packets.append((a / fs, b / fs))
+        t = b / fs + rng.uniform(*gap_ms) / 1e3
+    return out, mask, packets
+
+
+def wifi_scene(offset_hz: float = 0.0, power_dbfs: float = -25.0, noise_dbfs: float = -45.0,
+               fs: float = 20e6, duration_s: float = 0.5, seed: int = 3):
+    """A Wi-Fi-like channel (channel 8, 2447 MHz) in noise, as one array; for tests."""
+    x, mask, packets = ofdm_packets(fs, duration_s, seed)
+    n = len(x)
+    t = np.arange(n) / fs
+    rng = np.random.default_rng(seed + 1)
+    noise = np.sqrt(10 ** (noise_dbfs / 10) / 2) * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+    sig = db_to_amp(power_dbfs) * x * np.exp(2j * np.pi * offset_hz * t)
+    return (noise + sig).astype(np.complex64), mask, packets
+
+
+def write_wifi(path: str | Path, datatype: str = "ci8") -> Path:
+    """1 s of Wi-Fi-like OFDM packets at 2447 MHz (channel 8), 20 MS/s, centred on the channel."""
+    fs = 20e6
+    x, mask, packets = wifi_scene(0.0, -22.0, -42.0, fs, 1.0)
+    settings = ReceiverSettings(2447e6, fs, hardware="synthetic")
+    ann = [{"core:sample_start": 0, "core:sample_count": len(x),
+            "core:freq_lower_edge": 2447e6 - 8.3e6, "core:freq_upper_edge": 2447e6 + 8.3e6,
+            "core:label": "OFDM", "core:generator": "tayf.synth",
+            "core:comment": f"truth: Wi-Fi-like channel, 52 subcarriers, {len(packets)} packets, "
+                            f"{100 * mask.mean():.0f} % airtime"}]
+    return write_recording(path, x, settings, datatype, utc_now(),
+                           description="Synthetic Wi-Fi-like OFDM packets at 2447 MHz (channel 8), 20 MS/s",
+                           annotations=ann)

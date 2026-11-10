@@ -160,7 +160,8 @@ def test_arm_on_a_recording_finds_the_burst(tmp_path):
         # the burst at 0 s comes while the trigger is still learning the noise: it waits for the next
         assert r["signal_found"] and r["trigger"]["at_s"] == pytest.approx(1.0, abs=0.01)
         assert r["trigger"]["length_ms"] == pytest.approx(50 + 200 + 100, abs=10)
-        assert not r["bursts"]["continuous"] and r["observation_id"]
+        assert not r["bursts"]["continuous"] and r["observation_id"] is None          # kept in the session only
+        assert c.post(f"/api/session/inspections/{r['series_key']}/save", json={}).json()["observation_id"]
         v = c.get("/api/session/inspect/view", params={"key": r["series_key"], "t0_ms": 60, "t1_ms": 62}).json()
         assert not v["decimated"] and v["t0_ms"] == pytest.approx(60, abs=0.1)
         # nothing at an empty frequency: reported, not measured, not saved

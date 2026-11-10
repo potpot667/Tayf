@@ -119,7 +119,7 @@ function showZoom() {
   $("ro-zoom").textContent = S.zoom ? `${z.toFixed(1)}× (view ${fmtHz(S.zoom.w, 1)})` : "full span";
   $("btn-zoom-reset").disabled = !S.zoom;
   syncZoomSlider();
-  $("btn-zoom").classList.toggle("hidden", !(S.zoom && S.status?.mode === "scan"));
+  $("btn-zoom").disabled = !(S.zoom && S.status?.mode === "scan");
 }
 // Frequency labels need more digits the closer you zoom.
 const axisDigits = (span) => Math.min(6, Math.max(3, Math.ceil(-Math.log10(span / 8 / 1e6)) + 1));
@@ -177,9 +177,16 @@ function drawSpectrum() {
 
   // annotations (truth for synthetic scenes, labels in SigMF files)
   if ($("chk-truth").checked && S.status?.annotations) {
+    // only the labels that cover the moment shown (a file may label every packet)
+    const fsr = S.status.sample_rate_hz, now = (S.status.position_s ?? 0) * fsr, seen = new Set();
     for (const a of S.status.annotations) {
       const lo2 = a["core:freq_lower_edge"], hi2 = a["core:freq_upper_edge"];
       if (lo2 == null || hi2 == null) continue;
+      const s0 = a["core:sample_start"] ?? 0, n0 = a["core:sample_count"];
+      if (n0 != null && (now < s0 - 0.05 * fsr || now > s0 + n0 + 0.05 * fsr)) continue;
+      const key = `${lo2}|${hi2}|${a["core:label"]}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       const x0 = xOf(lo2), x1 = Math.max(xOf(hi2), x0 + 2 * b.r);
       ctx.fillStyle = css.getPropertyValue("--truth"); ctx.fillRect(x0, b.y, x1 - x0, b.h);
       ctx.fillStyle = css.getPropertyValue("--truth-line"); ctx.textAlign = "center";
@@ -248,12 +255,24 @@ function drawSpectrum() {
       ctx.setLineDash(d.confirmed ? [] : [3 * b.r, 3 * b.r]);
       ctx.strokeRect(x0, yTop, x1 - x0, yBot - yTop);
       ctx.setLineDash([]);
-      if (d.confirmed) { ctx.fillStyle = col; ctx.textAlign = "center"; ctx.fillText(`#${d.track}`, (x0 + x1) / 2, yTop - 3 * b.r); }
+      if (d.confirmed) { ctx.fillStyle = col; ctx.textAlign = "center"; ctx.fillText(`#${d.track}${d.at_edge ? " ⟷ continues past the edge" : ""}`, (x0 + x1) / 2, yTop - 3 * b.r); }
     }
   }
   if (S.cursorHz != null) {
     ctx.strokeStyle = css.getPropertyValue("--accent"); ctx.lineWidth = 1;
     const x = xOf(S.cursorHz); ctx.beginPath(); ctx.moveTo(x, b.y); ctx.lineTo(x, b.y + b.h); ctx.stroke();
+  }
+  // Low sample rates: the HackRF's filter can't go below 1.75 MHz, so the span's edges may hold
+  // folded-in (aliased) signals: shade them
+  if (S.status?.mode !== "scan" && S.frame && edgeUnreliable()) {
+    const lo = loOf(S.frame), half = S.status.sample_rate_hz / 2, inner = 0.8 * half;
+    ctx.fillStyle = "rgba(139,148,161,0.10)";
+    for (const [a, z] of [[lo - half, lo - inner], [lo + inner, lo + half]]) {
+      const x0 = xOf(a), x1 = xOf(z);
+      if (x1 > b.x && x0 < b.x + b.w) ctx.fillRect(x0, b.y, x1 - x0, b.h);
+    }
+    ctx.fillStyle = "rgba(139,148,161,0.7)"; ctx.textAlign = "left";
+    ctx.fillText("edge: may alias", Math.max(b.x + 2 * b.r, xOf(lo - half) + 3 * b.r), b.y + b.h - 4 * b.r);
   }
   // The Signal Inspector's target (orange while armed)
   const it = S.status?.mode !== "scan" && inspTarget();
@@ -536,7 +555,11 @@ function setStatus(st) {
   const badge = $("session-badge");
   badge.textContent = st.active ? `Session ${st.session_id}: ${st.mode}` : "No session";
   badge.classList.toggle("on", !!st.active);
-  $("session-badge2").textContent = st.active ? st.mode : "";
+  // a simulated radio or a synthetic recording must never pass for real signals
+  const fake = st.active && /Simulated|synthetic/i.test(st.settings?.hardware || "");
+  $("session-badge2").textContent = st.active ? st.mode + (fake ? (st.mode === "recording" ? " · synthetic" : " · simulated") : "") : "";
+  $("session-badge2").classList.toggle("sim", !!fake);
+  $("session-badge2").dataset.tip = fake ? "Not a real radio: the Simulated HackRF (used when no HackRF is found) or a synthetic test recording. Its signals are made up." : "";
   if (st.active && st.mode !== "scan" && !$("insp-f").value) setInspTarget(st.mode === "live" ? st.tuned_hz : st.center_freq_hz, null, false);
   $("gain-total").textContent = st.active && st.gains && st.mode !== "recording" ? `${st.gains.total_db} dB total` : "";
   if (!st.active) return;
@@ -554,6 +577,8 @@ function setStatus(st) {
   $("chk-dc").checked = st.dc_remove;
   showHealth(st);
   showZoom();
+  updateRxStatus();
+  updateFlow();
   $("an-title").textContent = st.name;
   if (scan) {
     showScan(st);
@@ -623,8 +648,9 @@ function showHealth(st) {
   if (h.level_dbfs == null) return;
   const lvl = $("ro-level"), clip = $("ro-clip");
   const hint = { ok: "", low: " (low: raise the gain)", clipping: " (clipping: lower the gain)" }[h.level_hint];
-  lvl.textContent = `${h.level_dbfs.toFixed(1)} dBFS${h.level_hint === "low" ? hint : ""}`;
-  clip.textContent = `${h.clip_pct.toFixed(2)} %${h.level_hint === "clipping" ? hint : ""}`;
+  lvl.textContent = `${h.level_dbfs.toFixed(1)} dBFS`;
+  clip.textContent = `${h.clip_pct.toFixed(2)} %`;
+  void hint;
   lvl.classList.toggle("warn", h.level_hint === "low");
   clip.classList.toggle("warn", h.level_hint === "clipping");
 }
@@ -854,16 +880,28 @@ $("btn-go-live").onclick = async () => {
   const st = S.status;
   const back = { radio: st.radio, f_lo_hz: st.f_lo_hz, f_hi_hz: st.f_hi_hz, bin_hz: st.bin_hz, amp: st.gains.amp,
                  lna_db: st.gains.lna_db, vga_db: st.gains.vga_db, antenna_id: st.antenna_id, preset_id: st.preset_id };
+  const carry = { hz: S.sel.hz, box: boxAt(S.sel.hz), view: { zoom: S.zoom, sel: S.sel, hold: $("sel-hold").value } };
+  const ant = S.goLiveAntenna || st.antenna_id;
   try {
     await openLive({ radio: st.radio, center_hz: Math.round(S.sel.hz / 1e3) * 1e3,
                      sample_rate_hz: parseFloat($("scan-live-rate").value), amp: st.gains.amp,
-                     lna_db: st.gains.lna_db, vga_db: st.gains.vga_db, antenna_id: st.antenna_id });
-    S.lastScan = back;
+                     lna_db: st.gains.lna_db, vga_db: st.gains.vga_db, antenna_id: ant });
+    S.lastScan = back; S.lastScanView = carry.view; S.goLiveAntenna = null;
     $("btn-live-back").classList.remove("hidden");
+    // the Inspector starts on the signal you picked in the scan
+    if (carry.box) setInspTarget(carry.box.hz, carry.box.bw, false); else setInspTarget(Math.round(carry.hz / 100) * 100, null, false);
   } catch (e) { $("scan-sel").textContent = e.message; }
 };
 $("btn-live-back").onclick = async () => {
-  try { await openScan(S.lastScan); } catch (e) { alert(e.message); }
+  const view = S.lastScanView;
+  try {
+    await openScan(S.lastScan);
+    if (view) {            // back where you were: zoom, selection, peak hold
+      S.zoom = view.zoom; $("sel-hold").value = view.hold; $("sel-hold").dispatchEvent(new Event("change"));
+      if (view.sel) setSelection(view.sel);
+      showZoom(); scheduleDraw();
+    }
+  } catch (e) { alert(e.message); }
 };
 $("scan-preset").onchange = (e) => {
   const b = S.presets.find((x) => x.id === e.target.value);
@@ -991,6 +1029,7 @@ function showCandidates(force = false) {
   $("cand-empty").textContent = on ? "No signals yet." : "Detection is off.";
   $("tab-sig-n").textContent = on && tr.length ? tr.length : "";
   showSigMini();
+  updateRxStatus();
   $("cand-info").textContent = on ? `${tr.length} now · ${S.det.closed} finished this session · detector ${S.det.cost_ms} ms/frame` : "";
   $("cand-table").querySelector("tbody").innerHTML = tr.map((t) => `
     <tr data-track="${t.id}" class="${t.present ? "" : "gone"}${t.spur ? " spur" : ""}${t.id === S.selTrack ? " sel" : ""}">
@@ -1102,6 +1141,8 @@ const fmtMs = (v) => v >= 1000 ? (v / 1000).toFixed(2) + " s" : v.toFixed(v < 10
 function showInspection(r) {
   S.inspection = r;
   openInspModal();
+  showSaveState(r);
+  loadSessionList();
   const b = r.bursts, found = r.signal_found;
   setInspTarget(r.requested_hz, r.requested_bw_hz, false);
   $("insp-title").textContent = `Signal Inspector · ${r.track_id ? "#" + r.track_id + " · " : ""}${fmtHz(found ? r.f_center_hz : r.requested_hz, 4)}`;
@@ -1120,14 +1161,27 @@ function showInspection(r) {
   } else {
     m.push(["Centre frequency", fmtHz(r.f_center_hz, 5), "Power-weighted centre of the signal's spectrum."],
       ["Offset", `${r.offset_hz >= 0 ? "+" : ""}${fmtHz(r.offset_hz, 2)}`, "Centre minus the requested frequency."],
-      ["Occupied bandwidth (99 %)", fmtHz(r.obw_hz, 1), "Width holding 99 % of the signal's power (ITU definition)."],
+      ["Occupied bandwidth (99 %)", ({ "lower bound": "≥ ", approximate: "≈ " }[r.bw_confidence] || "") + fmtHz(r.obw_hz, 1),
+        "Width holding 99 % of the signal's power (ITU definition). ≥ = only part of the signal was seen (lower bound); ≈ = weak signal, approximate."],
       ["−26 dB bandwidth", fmtHz(r.bw26_hz, 1), "Width where the spectrum is within 26 dB of its peak (emission bandwidth)."],
       ["Power", `${r.power_dbfs.toFixed(1)} dBFS`, "Signal power in the channel, noise removed, averaged over the whole capture (gaps included). dBm needs calibration."],
       ["SNR", `${r.snr_db.toFixed(1)} dB`, "Signal power over the noise in its occupied bandwidth."],
       ["Noise density", `${r.noise_dbfs_hz.toFixed(1)} dBFS/Hz`, "Noise around the signal, per Hz."],
-      ["Activity", b.continuous ? "continuous" : `${b.count} pulse${b.count === 1 ? "" : "s"}, ${(100 * b.duty).toFixed(0)} % on`,
-        "Continuous, or on/off pulses found on the envelope of the signal's own band (edges at half power)."]);
-    if (!b.continuous) {
+      ["Activity", b.continuous ? "continuous" : b.unit === "packet"
+        ? `${b.count} packet${b.count === 1 ? "" : "s"}, ${(100 * b.duty).toFixed(0)} % airtime`
+        : `${b.count} pulse${b.count === 1 ? "" : "s"}, ${(100 * b.duty).toFixed(0)} % on`,
+        "Continuous, or bursts found on the envelope of the signal's own band. Noise-like (OFDM) signals are measured per packet: the envelope is smoothed over ~4 µs so fades inside a packet don't split it."]);
+    if (!b.continuous && b.unit === "packet") {
+      if (b.length_ms.median != null) m.push(["Packet length", `${fmtMs(b.length_ms.median)} (${fmtMs(b.length_ms.min)} – ${fmtMs(b.length_ms.max)})`, "Median (min – max) of complete packets."]);
+      if (b.gap_ms.median != null) m.push(["Gap", `${fmtMs(b.gap_ms.median)} (${fmtMs(b.gap_ms.min)} – ${fmtMs(b.gap_ms.max)})`, "Median (min – max) of the silences between packets."]);
+      m.push(["Packets per second", (b.count / r.duration_s).toFixed(0), "Packets in the capture divided by its length."]);
+      if (b.on_power_dbfs != null) m.push(["Power while on", `${b.on_power_dbfs.toFixed(1)} dBFS`, "Power during the packets only."]);
+    }
+    if (r.noise_like) {
+      m.push(["Spectral flatness", r.spectral_flatness.toFixed(2), "Inside the occupied bandwidth: 1 = perfectly flat (noise, OFDM), lower = peaked (FM, narrow carriers)."]);
+      m.push(["Envelope spread", r.envelope_spread.toFixed(2), "Std/mean of |x| while on: about 0.52 for noise-like signals (many subcarriers), near 0 for constant-envelope FM/FSK."]);
+    }
+    if (!b.continuous && b.unit !== "packet") {
       if (b.length_ms.median != null) m.push(["Pulse length", `${fmtMs(b.length_ms.median)} (${fmtMs(b.length_ms.min)} – ${fmtMs(b.length_ms.max)})`, "Median (min – max) of complete pulses. Two clear widths suggest PWM bits."]);
       if (b.gap_ms.median != null) m.push(["Gap", `${fmtMs(b.gap_ms.median)} (${fmtMs(b.gap_ms.min)} – ${fmtMs(b.gap_ms.max)})`, "Median (min – max) of the silences between pulses (the max is usually the gap between frames)."]);
       if (b.period_ms != null) m.push(["Pulse period", fmtMs(b.period_ms), "Median time from one pulse's start to the next (≈ one bit for PWM/Manchester)."]);
@@ -1148,7 +1202,7 @@ function showInspection(r) {
   }
   $("insp-metrics").innerHTML = m.map(([k, v, tip]) => `<div data-tip="${esc(tip)}"><span>${k}</span><b>${esc(v)}</b></div>`).join("");
   // Hints: interpretations that can be wrong, each with what it rests on
-  $("insp-hints").innerHTML = !found ? "" : r.width_warning ? `<div class="alert-chip wrap">${esc(r.width_warning)}</div>` : r.hints.length
+  $("insp-hints").innerHTML = !found ? "" : (r.width_warning || r.span_warning) ? [r.span_warning, r.width_warning].filter(Boolean).map((w) => `<div class="alert-chip wrap">${esc(w)}</div>`).join("") : r.hints.length
     ? r.hints.map((h) => `<span class="hint" data-tip="A hint, not a measurement: the classifier (Phase 4) decides the modulation."><span class="tag">hint</span><b>${esc(h.name)}: ${esc(h.value)}</b><span class="basis">${esc(h.basis)}</span></span>`).join("")
     : '<span class="muted">No modulation hint (no symbol-rate line, no clear keying pattern).</span>';
   $("insp-notes").textContent = r.notes.join(" ");
@@ -1171,7 +1225,28 @@ function drawInspPlots() {
 }
 
 // ---------- time zoom (Envelope, I/Q, Instantaneous frequency share one time axis) ----------
+// Raw I/Q scatter: equal axes, scaled to the data (99th percentile), dense clouds by low alpha
+function rawScatter(cv, sc) {
+  fitCanvas(cv);
+  const ctx = cv.getContext("2d"), r = window.devicePixelRatio || 1;
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (!sc || !sc.i.length) return;
+  const mags = sc.i.map((v, k) => Math.hypot(v, sc.q[k])).sort((a, b) => a - b);
+  const lim = (mags[Math.floor(0.99 * (mags.length - 1))] || 1e-9) * 1.15;
+  const s = Math.min(cv.width, cv.height) / 2 - 14 * r, cx = cv.width / 2, cy = cv.height / 2 - 4 * r, k = s / lim;
+  ctx.strokeStyle = "#262c35"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(cx - s, cy); ctx.lineTo(cx + s, cy); ctx.moveTo(cx, cy - s); ctx.lineTo(cx, cy + s); ctx.stroke();
+  ctx.beginPath(); ctx.arc(cx, cy, s / 1.15, 0, 2 * Math.PI); ctx.stroke();
+  const n = sc.i.length, a = Math.min(0.7, Math.max(0.08, 600 / n)), d = Math.max(1, 1.2 * r);
+  ctx.fillStyle = `rgba(79,179,255,${a})`;
+  for (let j = 0; j < n; j++) ctx.fillRect(cx + sc.i[j] * k - d / 2, cy - sc.q[j] * k - d / 2, d, d);
+  ctx.fillStyle = "#8b94a1"; ctx.font = `${10 * r}px system-ui`; ctx.textAlign = "left";
+  ctx.fillText("I →", cx + s - 18 * r, cy - 4 * r); ctx.fillText("Q ↑", cx + 4 * r, cy - s + 10 * r);
+  ctx.textAlign = "right";
+  ctx.fillText(`${n} samples${sc.every > 1 ? ` (every ${sc.every}th)` : ""} · ring = ${(lim / 1.15).toFixed(3)} FS`, cv.width - 4 * r, cv.height - 4 * r);
+}
 function drawTime(tv) {
+  rawScatter($("iv-raw"), tv.scatter);
   S.tz.t0 = tv.t0_ms; S.tz.t1 = tv.t1_ms;
   const xr = [tv.t0_ms, tv.t1_ms], span = tv.t1_ms - tv.t0_ms;
   const tf = (x) => span < 0.05 ? (x * 1e3).toFixed(1) + " µs" : span < 5 ? x.toFixed(3) + " ms" : fmtMs(x);
@@ -1338,15 +1413,15 @@ function showArm(st) {
 // History panel: earlier observations of the same signal (matched by frequency and width)
 function showHistory(r) {
   const h = r.history, el = $("insp-history");
-  if (!h) { el.innerHTML = r.signal_found === false ? '<div class="muted small">Not saved: no signal was found (noise is not an observation).</div>' : ""; return; }
-  const p = h.profile, d = h.detector;
-  const label = { new: "New: never inspected before", known: "Known signal", changed: "Changed since last time" }[h.status];
+  if (!h) { el.innerHTML = r.signal_found === false ? '<div class="muted small">No signal was found, so there is nothing to compare or save.</div>' : ""; return; }
+  const p = h.profile || { n_observations: 0 }, d = h.detector || { sessions: 0 };
+  const label = { new: h.saved ? "New: never seen before" : "New: not in your observations", known: "Known signal", changed: "Changed since last time" }[h.status];
   const tip = { new: "No earlier observation matches this frequency and width. A signal profile was started.",
     known: "Matches an earlier observation and nothing important changed (bandwidth within ±25 %, same burst pattern).",
     changed: "Matches an earlier observation, but something differs (listed)." }[h.status];
   const facts = [
-    `first seen ${fmtDate(h.first_seen)}`,
-    `inspected ${p.n_observations}×`,
+    h.first_seen ? `first seen ${fmtDate(h.first_seen)}` : "never seen before",
+    `${p.n_observations} saved observation${p.n_observations === 1 ? "" : "s"}`,
     d.sessions ? `found by the detector in ${d.sessions} session${d.sessions === 1 ? "" : "s"} (last ${fmtDate(d.last_seen)})` : "not yet in any finished detector track",
   ];
   const act = (o) => o.continuous == null ? "" : o.continuous ? "continuous" : `bursts${o.period_ms ? ", every " + fmtMs(o.period_ms) : ""}`;
@@ -1355,13 +1430,14 @@ function showHistory(r) {
     <tr${o.isNow ? ' class="sel"' : ""}><td>${o.isNow ? "now" : "#" + o.id}</td><td>${fmtDate(o.time)}</td><td>${fmtHz(o.f_center_hz, 5)}</td>
       <td>${fmtHz(o.obw_hz, 1)}</td><td>${o.snr_db.toFixed(1)} dB</td><td>${o.power_dbfs.toFixed(1)} dBFS</td><td>${act(o)}</td>
       <td class="muted">${esc(setup(o))}</td></tr>`).join("");
-  el.innerHTML = `<h3>History <span class="badge ${h.status}" data-tip="${esc(tip)}">${label}</span>
+  el.innerHTML = `<h3>History ${h.saved ? "" : '<span class="hist-preview">(preview: this inspection is not saved)</span>'} <span class="badge ${h.status}" data-tip="${esc(tip)}">${label}</span>
       <span class="muted small">${facts.join(" · ")}</span></h3>
     ${h.changes.length ? `<div class="warn small">${h.changes.map(esc).join("; ")}</div>` : ""}
     <table class="list"><thead><tr><th></th><th>Time</th><th>Centre</th><th data-tip="99 % occupied bandwidth.">OBW</th><th>SNR</th>
       <th data-tip="Only comparable between rows with the same antenna and gains (dBm needs calibration).">Power</th><th>Activity</th><th>Antenna · gains</th></tr></thead>
       <tbody>${rows}</tbody></table>
-    <div class="muted small">Saved as observation #${r.observation_id} with its I/Q (${fmtHz(r.fs_channel_hz, 1)} channel): ${esc(r.iq_path)}</div>`;
+    <div class="muted small">${r.saved ? `Saved as observation #${r.observation_id} with its I/Q (${fmtHz(r.fs_channel_hz, 1)} channel): ${esc(r.iq_path)}`
+      : "Not saved: it stays in This session until the session ends. ☆ Save observation keeps it, with its I/Q, in your observations and this history."}</div>`;
 }
 // ---------- Receiver Check ----------
 $("btn-check").onclick = async () => {
@@ -1606,6 +1682,12 @@ $("btn-synth-am").onclick = async (e) => {
   try { await api("/api/recordings/synthetic?scene=am", { method: "POST" }); await loadHome(); }
   catch (err) { alert(err.message); }
   finally { e.target.disabled = false; e.target.textContent = "Make synthetic AM"; }
+};
+$("btn-synth-wifi").onclick = async (e) => {
+  e.target.disabled = true; e.target.textContent = "Generating…";
+  try { await api("/api/recordings/synthetic?scene=wifi", { method: "POST" }); await loadHome(); }
+  catch (err) { alert(err.message); }
+  finally { e.target.disabled = false; e.target.textContent = "Make synthetic Wi-Fi"; }
 };
 $("import-form").onsubmit = async (e) => {
   e.preventDefault();
@@ -1855,3 +1937,137 @@ function stopProgress(error) {
   if (error) { el.classList.add("err"); el.querySelector(".bar").classList.remove("indet"); el.querySelector(".ptext").textContent = error; }
   else el.classList.add("hidden");
 }
+
+// ================= v6: receiver status, workflow, wideband results =================
+const edgeUnreliable = () => S.status && S.status.mode !== "scan" && S.status.sample_rate_hz < 8e6;
+// What could make the picture misleading right now: one list, worst first.
+// Severity: 0 good, 1 note, 2 warning, 3 problem.
+function rxItems() {
+  const st = S.status;
+  if (!st?.active) return [];
+  const it = [], h = st.health || {}, mode = st.mode;
+  if (mode !== "scan" && h.level_dbfs != null) {
+    if (h.level_hint === "clipping")
+      it.push({ s: 3, t: "Possible overload", d: `${h.clip_pct.toFixed(2)} % of samples are at full scale (ADC ${h.level_dbfs.toFixed(1)} dBFS). Clipping creates false signals across the band. Lower the VGA, then the LNA; keep the amp off.` + (mode === "recording" ? " (This recording was made like that.)" : "") });
+    else if (h.level_hint === "low")
+      it.push({ s: 2, t: "Gain too low", d: `ADC level ${h.level_dbfs.toFixed(1)} dBFS: below about −35 dBFS the 8-bit converter barely sees the noise, so weak signals disappear. Raise the LNA first, then the VGA, or run Receiver Check.` + (mode === "recording" ? " (This recording was made like that.)" : "") });
+  }
+  const aw = mode === "live" ? $("ant-warn").textContent : mode === "scan" ? $("scan-warn").textContent : "";
+  if (aw) it.push({ s: aw.startsWith("No antenna") ? 1 : 2, t: aw.startsWith("No antenna") ? "No antenna selected" : "Antenna not suited to this frequency",
+                    d: aw.startsWith("No antenna") ? "Choose the antenna in the Antenna card: it is saved with recordings and checked against the frequency." : `${aw}. Signals may look weaker than they are; nothing is blocked.` });
+  if (S.frame && S.carriers?.length) {
+    const [lo, hi] = viewSpan(), inView = S.carriers.filter((c) => c.freq_hz >= lo && c.freq_hz <= hi);
+    if (inView.length) it.push({ s: 1, t: "Known receiver spur in view", d: `The HackRF makes its own carrier at ${inView.map((c) => fmtHz(c.freq_hz, 3)).join(", ")} (marked on the spectrum): not a real signal.` });
+  }
+  if (edgeUnreliable())
+    it.push({ s: 1, t: "Span edges may alias", d: `At ${fmtRate(st.sample_rate_hz)} the HackRF's analog filter cannot go narrower than 1.75 MHz, so signals just outside the span fold in near its edges (shaded). Trust the inner part; the HackRF documentation recommends 8 MS/s or more (10 MS/s has the flattest floor here).` });
+  const edge = (S.det?.boxes || []).find((d) => d.at_edge && d.wide);
+  if (edge) it.push({ s: 2, t: "Signal runs past the span edge", d: `A wide signal (${fmtHz(edge.bandwidth_hz, 1)} visible) continues beyond what the radio captures: its bandwidth will read low. ${mode === "live" ? "Retune to centre it or raise the sample rate." : ""}` });
+  return it.sort((a, b) => b.s - a.s);
+}
+function updateRxStatus() {
+  const el = $("rx-status");
+  if (!el) return;
+  const it = rxItems(), worst = it[0];
+  el.className = "rx-pill s" + (worst ? worst.s : 0);
+  el.textContent = worst ? `● ${worst.t}${it.length > 1 ? ` (+${it.length - 1})` : ""}` : "● Receiver: good";
+  if (!$("rx-pop").classList.contains("hidden")) showRxPop();
+}
+function showRxPop() {
+  const it = rxItems();
+  $("rx-pop").innerHTML = (it.length ? it : [{ s: 0, t: "Receiver: good", d: "Level in range, no clipping, antenna suited, no known spur in view." }])
+    .map((x) => `<div class="rx-item s${x.s}"><b>${esc(x.t)}</b><span class="muted">${esc(x.d)}</span></div>`).join("") +
+    (S.status?.mode === "live" ? '<button id="rx-check" class="mini-btn">Run Receiver Check</button>' : "");
+  if ($("rx-check")) $("rx-check").onclick = () => { $("rx-pop").classList.add("hidden"); $("btn-check").click(); };
+}
+$("rx-status").onclick = (e) => { e.stopPropagation(); const p = $("rx-pop"); p.classList.toggle("hidden"); if (!p.classList.contains("hidden")) showRxPop(); };
+document.addEventListener("click", (e) => { if (!e.target.closest("#rx-pop") && e.target !== $("rx-status")) $("rx-pop").classList.add("hidden"); });
+
+// ---------- Explore → Focus → Inspect → Save ----------
+function updateFlow() {
+  const mode = S.status?.mode, modal = !$("insp-modal").classList.contains("hidden");
+  const state = {
+    explore: mode === "scan" ? "active" : S.lastScan ? "done" : "",
+    focus: mode === "live" || mode === "recording" ? (modal ? "done" : "active") : "",
+    inspect: modal ? "active" : S.inspection ? "done" : "",
+    save: S.inspection?.observation_id ? "done" : "",
+  };
+  for (const b of document.querySelectorAll("#flow button")) {
+    b.classList.toggle("active", state[b.dataset.step] === "active");
+    b.classList.toggle("done", state[b.dataset.step] === "done");
+  }
+  const f = document.querySelector('#flow [data-step="focus"]');
+  if (f) f.textContent = mode === "recording" ? "2 Focus (recording)" : "2 Focus";
+}
+for (const b of document.querySelectorAll("#flow button")) b.onclick = () => {
+  const mode = S.status?.mode, step = b.dataset.step;
+  if (step === "explore") { if (mode !== "scan") (S.lastScan ? $("btn-live-back") : $("btn-back")).click(); }
+  else if (step === "focus") {
+    if (mode === "scan") { if (S.sel) $("btn-go-live").click(); else $("scan-sel").textContent = "Click a signal on the scan first, then Focus opens it live."; }
+  } else if (step === "inspect") {
+    if (mode === "scan") { $("scan-sel").textContent = "Inspecting needs I/Q: select a signal and open it live (Focus) first."; return; }
+    if (S.inspection) openInspModal(); else $("insp-go").click();
+  } else if (step === "save") {
+    if (S.inspection) { openInspModal(); setTimeout(() => document.querySelector(".hist-fold")?.scrollIntoView({ block: "start" }), 120); }
+  }
+  updateFlow();
+};
+const _openModal = openInspModal, _closeModal = closeInspModal;
+openInspModal = function () { _openModal(); updateFlow(); };
+closeInspModal = function () { _closeModal(); updateFlow(); };
+
+// ---------- scan selection: suggest an antenna for the live view ----------
+function suggestAntenna(hz) {
+  const cur = S.antennas.find((a) => a.id === S.status?.antenna_id);
+  const ok = (a) => a && hz >= a.freq_min_hz && hz <= a.freq_max_hz;
+  if (ok(cur)) return null;
+  return S.antennas.filter(ok).sort((a, b) => (a.freq_max_hz - a.freq_min_hz) - (b.freq_max_hz - b.freq_min_hz))[0] || null;
+}
+const _setSelection = setSelection;
+setSelection = function (sel) {
+  _setSelection(sel);
+  S.goLiveAntenna = null;
+  if (!sel) return;
+  const sug = suggestAntenna(sel.hz);
+  if (sug) {
+    $("scan-sel").insertAdjacentHTML("beforeend", `<div class="ant-sug"><span class="alert-chip">Current antenna not rated here</span> <button class="mini-btn" id="use-sug">Use ${esc(sug.name)} for live</button></div>`);
+    $("use-sug").onclick = () => { S.goLiveAntenna = sug.id; $("use-sug").textContent = `✓ ${sug.name} for live`; $("use-sug").disabled = true; };
+  }
+};
+
+// ================= session history + save on demand =================
+function showSaveState(r) {
+  const b = $("insp-save");
+  b.classList.toggle("saved", !!r.saved);
+  b.disabled = !r.signal_found || !!r.saved;
+  b.innerHTML = r.saved ? `&#10003; Saved as #${r.observation_id}` : r.signal_found ? "&#9734; Save observation" : "Nothing to save";
+}
+$("insp-save").onclick = async () => {
+  const r = S.inspection;
+  if (!r || r.saved) return;
+  $("insp-save").disabled = true; $("insp-save").textContent = "Saving…";
+  try {
+    const res = await api(`/api/session/inspections/${r.series_key}/save`, { method: "POST", body: {} });
+    Object.assign(r, res);
+    showSaveState(r); showHistory(r); loadSessionList(); updateFlow();
+  } catch (e) { $("insp-save").disabled = false; $("insp-save").textContent = "☆ Save observation"; alert(e.message); }
+};
+async function loadSessionList() {
+  if (!S.status?.active || S.status.mode === "scan") return;
+  let rows = [];
+  try { rows = await api("/api/session/inspections"); } catch (e) { return; }
+  $("sess-n").textContent = rows.length ? `${rows.length}${rows.some((x) => x.saved) ? ` · ${rows.filter((x) => x.saved).length} saved` : ""}` : "";
+  const open = S.inspection?.series_key;
+  $("sess-list").innerHTML = rows.length ? rows.map((x) => `
+    <div class="sess-row${x.key === open ? " open" : ""}${x.found ? "" : " nosig"}" data-key="${x.key}" title="Open this inspection">
+      <span class="st${x.saved ? " saved" : ""}">${x.saved ? "&#10003;" : x.found ? "&#9734;" : "–"}</span>
+      <span class="f">${fmtHz(x.f_hz, 4)}${x.trigger ? " ⏱" : ""}</span>
+      <span class="muted">${new Date(x.time).toLocaleTimeString([], { hour12: false })}</span>
+      <span class="sub">${x.found ? [x.obw_hz && fmtHz(x.obw_hz, 1), x.activity, x.hint, x.status && (x.saved ? x.status : x.status + "?")].filter(Boolean).map(esc).join(" · ") : "no signal"}</span>
+    </div>`).join("") : '<div class="empty">No inspections yet.</div>';
+}
+$("sess-list").onclick = async (e) => {
+  const row = e.target.closest("[data-key]");
+  if (!row) return;
+  try { showInspection(await api(`/api/session/inspections/${row.dataset.key}`)); } catch (err) { alert(err.message); }
+};

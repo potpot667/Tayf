@@ -243,6 +243,18 @@ class Store:
                 n = max(n, r["n"])
         return {"first_seen": min(firsts) if firsts else None, "sessions": n}
 
+    def preview_history(self, origin: str, m: dict, settings: dict) -> dict:
+        """What saving this inspection would say (new / known / changed), without writing."""
+        f, bw = m["f_center_hz"], m["obw_hz"]
+        h = self.history_for(f, bw, origin)
+        prof, prev, now = h["profile"], h["previous"], _brief(m, settings)
+        if prof is None:
+            status, diff = "new", []
+        else:
+            diff = H.changes(prev[0], now) if prev else []
+            status = "changed" if diff else "known"
+        return {**h, "status": status, "changes": diff, "now": now, "saved": False}
+
     def set_observation_iq(self, observation_id: int, meta_path: str) -> None:
         self._x("UPDATE observations SET iq_meta_path = ? WHERE id = ?", (meta_path, observation_id))
 

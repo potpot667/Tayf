@@ -65,10 +65,12 @@
         <thead><tr><th>Name</th><th>Center</th><th>Sample rate</th><th>Duration</th><th>Format</th><th>History</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
-      <p class="muted" id="rec-empty">No recordings yet. Make the synthetic test scene or import a file.</p>
+      <p class="muted" id="rec-empty">No recordings yet. Make a test signal below, record one in Live, or import a file.</p>
       <div class="row">
+        <div class="test-sig-t">Test signals <span class="muted small">(synthetic recordings with known answers: added to the list above, open them with Analyze)</span></div>
         <button id="btn-synth">Make synthetic test scene</button>
         <button id="btn-synth-am" data-tip="5 s of AM at 120.700 MHz (airband-like): 1 kHz audio tone, 60 % modulation depth, in noise. For checking the Signal Inspector against a known AM signal.">Make synthetic AM</button>
+        <button id="btn-synth-wifi" data-tip="1 s of Wi-Fi-like OFDM packets at 2447 MHz (channel 8), 20 MS/s: 52 subcarriers (~16.6 MHz), packets of 0.1-2 ms. For checking wideband detection and inspection.">Make synthetic Wi-Fi</button>
       </div>
       <details>
         <summary>Import a file from disk</summary>
@@ -119,9 +121,17 @@
       <span id="session-badge2" class="mode-pill"></span>
       <div class="an-title"><strong id="an-title"></strong><span id="an-info" class="muted"></span></div>
       <span class="spacer"></span>
+      <nav id="flow" class="flow">
+        <button data-step="explore" data-tip="Explore: scan a wide band (power only) to find activity. From live: back to your scan with its range, zoom and selection.">1 Explore</button><span class="sep">›</span>
+        <button data-step="focus" data-tip="Focus: live I/Q at the selected frequency (from a scan: Open live here, with the frequency, width and a suitable antenna carried over).">2 Focus</button><span class="sep">›</span>
+        <button data-step="inspect" data-tip="Inspect: measure the selected frequency (or open the last inspection).">3 Inspect</button><span class="sep">›</span>
+        <button data-step="save" data-tip="Save: every inspection is saved automatically with its I/Q and matched to history. Click to see the last one's history.">4 Save</button>
+      </nav>
+      <span class="spacer"></span>
       <button id="btn-live-back" class="live-only hidden" data-tip="Return to the scan you came from, with its range and gains.">&larr; Back to scan</button>
       <button id="btn-help" class="ghost-btn" data-tip="Mouse controls and help settings.">? Help</button>
     </header>
+    <div id="rx-pop" class="help-pop rx-pop hidden"></div>
     <div id="help-pop" class="help-pop hidden">
       <label class="chk"><input type="checkbox" id="chk-tips-all"> Hover explanations on every control</label>
       <p class="muted small">Off: explanations appear only on the <span class="info static">i</span> icons.</p>
@@ -215,8 +225,9 @@
                 <option value="10000">10k</option><option value="100000" selected>100k</option><option value="1000000">1M</option><option value="10000000">10M</option></select></div>
           </div>
           <span class="spacer"></span>
-          <span id="ant-warn" class="alert-chip live-only"></span>
-          <span id="scan-warn" class="alert-chip scan-only"></span>
+          <span id="ant-warn" class="data-only"></span>
+          <span id="scan-warn" class="data-only"></span>
+          <button id="rx-status" class="rx-pill" data-tip="Receiver status: what could make the picture misleading right now. Click for details.">● Receiver: …</button>
           <span id="rec-info" class="muted small live-only"></span>
           </div>
           <div class="stats">
@@ -259,6 +270,7 @@
               <button id="btn-zoom-reset" class="mini-btn" disabled>Full</button>
               <span class="muted">Zoom <b id="ro-zoom">full span</b></span>
             </span>
+            <button id="btn-zoom" class="mini-btn scan-only scan-range" disabled data-tip="Rescan only the part on screen, with finer bins. Zoom in on the part you want first (wheel, or the + button).">&#128269; Scan this range</button>
             <span class="spacer"></span>
             <span class="muted">Cursor <b id="ro-cursor">–</b></span>
           </div>
@@ -273,7 +285,7 @@
           <div class="big-freq" data-tip="The frequency to inspect: Alt+click the spectrum, press Pick then click, use Inspect on a Signals row, or type it."><input id="insp-f" type="number" step="0.0001" placeholder="—"><span class="unit">MHz</span></div>
           <div class="ctl" data-tip="Width looked at around the frequency. Only signal parts reaching into it are measured. A key fob ~10–25 kHz, airband AM ~8 kHz, FM broadcast ~200 kHz, BLE ~2 MHz.">
             <span class="k">Width</span>
-            <select id="insp-bw"><option value="2000">2 kHz</option><option value="5000">5 kHz</option><option value="10000">10 kHz</option><option value="20000" selected>20 kHz</option><option value="25000">25 kHz</option><option value="50000">50 kHz</option><option value="100000">100 kHz</option><option value="200000">200 kHz</option><option value="500000">500 kHz</option><option value="1000000">1 MHz</option><option value="2000000">2 MHz</option></select>
+            <select id="insp-bw"><option value="2000">2 kHz</option><option value="5000">5 kHz</option><option value="10000">10 kHz</option><option value="20000" selected>20 kHz</option><option value="25000">25 kHz</option><option value="50000">50 kHz</option><option value="100000">100 kHz</option><option value="200000">200 kHz</option><option value="500000">500 kHz</option><option value="1000000">1 MHz</option><option value="2000000">2 MHz</option><option value="5000000">5 MHz</option><option value="10000000">10 MHz</option><option value="15000000">15 MHz</option><option value="20000000">20 MHz</option><option value="1000000000">Full span</option></select>
             <button id="insp-pick" class="mini-btn hidden" data-tip="The next click on the spectrum sets the frequency instead of tuning (Alt+click does the same at any time).">Pick</button></div>
           <div id="sel-info" class="sel-info muted small"></div>
           <div class="actions">
@@ -303,7 +315,10 @@
             <div class="ctl" data-tip="Sample rate of the live view that opens = how much spectrum it shows at once."><span class="k">Live span</span><select id="scan-live-rate" class="sel-rate"></select></div>
             <button id="btn-go-live" class="action primary" data-tip="Stop the scan and open live mode (with I/Q) tuned to the selected signal.">Open live here</button>
           </div>
-          <button id="btn-zoom" class="action hidden" data-tip="Rescan only the part on screen, with finer bins.">Scan this range</button>
+        </section>
+        <section class="pcard no-scan">
+          <h4>This session <span id="sess-n" class="count"></span><span class="info" data-tip="Every inspection of this session, newest first. Click one to open it again. Only the ones you save (☆ in the inspection window) are kept after the session ends; the others are discarded with their I/Q.">i</span></h4>
+          <div id="sess-list" class="sess-list"><div class="empty">No inspections yet.</div></div>
         </section>
         <section class="pcard sig-mini">
           <h4>Signals <span id="tab-sig-n" class="count"></span></h4>
@@ -348,6 +363,7 @@
       <header class="modal-head">
         <div class="mh-title"><h3 id="insp-title">Signal Inspector</h3><div id="insp-msg" class="muted small"></div></div>
         <span class="spacer"></span>
+        <button id="insp-save" class="save-btn" data-tip="Keep this inspection permanently: its measurements and I/Q go into your observations and the signal's history (new / known / changed). Unsaved inspections stay in This session until the session ends.">&#9734; Save observation</button>
         <button id="insp-redo" class="mini-btn" data-tip="Measure the same frequency again.">&#8635; Inspect again</button>
         <button id="insp-close" class="mini-btn" data-tip="Close (Esc). Reopen with Show last inspection.">&#10005; Close</button>
       </header>
@@ -372,7 +388,8 @@
             <div data-plot="iv-iq"><div class="vt">I / Q <button class="expand mini-btn" data-tip="Open this plot full size.">&#x2922;</button></div><canvas id="iv-iq"></canvas></div>
             <div data-plot="iv-spec"><div class="vt">Spectrum <button class="expand mini-btn" data-tip="Open this plot full size.">&#x2922;</button></div><canvas id="iv-spec"></canvas></div>
             <div data-plot="iv-sgram"><div class="vt">Spectrogram <button class="expand mini-btn" data-tip="Open this plot full size.">&#x2922;</button></div><canvas id="iv-sgram"></canvas></div>
-            <div data-plot="iv-const"><div class="vt">Constellation <button class="expand mini-btn" data-tip="Open this plot full size.">&#x2922;</button></div><canvas id="iv-const"></canvas></div>
+            <div data-plot="iv-raw"><div class="vt" data-tip="Every I/Q sample of the signal's band plotted as a point (I across, Q up), for any signal, with no synchronisation. A constant-envelope signal (FM, FSK) is a ring; noise is a round cloud; on/off keying is a ring plus a dot at the centre; a frequency offset smears points around the circle. Follows the time zoom: zoom onto one burst to see just that.">Raw I/Q scatter <button class="expand mini-btn" data-tip="Open this plot full size.">&#x2922;</button></div><canvas id="iv-raw"></canvas></div>
+            <div data-plot="iv-const"><div class="vt" data-tip="Symbols of a single-carrier digital signal (PSK/QAM) after frequency and symbol-timing correction. Only when a symbol rate is found; a fuller synchronised version comes later.">Symbol constellation (synchronised) <button class="expand mini-btn" data-tip="Open this plot full size.">&#x2922;</button></div><canvas id="iv-const"></canvas></div>
           </div>
           <details class="fold hist-fold" open><summary>History of this signal</summary><div id="insp-history" class="insp-history"></div></details>
         </section>

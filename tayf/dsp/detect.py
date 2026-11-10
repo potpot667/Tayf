@@ -17,7 +17,10 @@ FCME assumes a flat floor (decision D8). Before it runs:
   - a slow trend (a running 25th percentile over a quarter of the span) is taken
     out too: a tilted floor (antenna, environment) would otherwise put its high
     side above FCME's single threshold. Signals narrower than about 3/4 of that
-    window barely move a low percentile;
+    window barely move a low percentile. WIDE signals (Wi-Fi, LTE: often most of
+    the span) would be taken for the trend and subtracted, leaving only their
+    shoulders as "small signals"; so steep-edged wide regions are found first and
+    left out of the trend (a tilt rises gradually, a signal rises at its edges);
 and after the noise set is found, a local floor (a running median of the noise
 bins) follows what is left.
 
@@ -30,7 +33,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 
 import numpy as np
-from scipy.ndimage import median_filter, percentile_filter, uniform_filter1d
+from scipy.ndimage import binary_closing, label, median_filter, percentile_filter, uniform_filter1d
 from scipy.stats import gamma
 
 from ..core.models import SpectrumFrame
@@ -47,7 +50,8 @@ class DetectorConfig:
     trend_window_frac: float = 1 / 4    # slow trend taken out before FCME (0 = off)
     dc_guard_hz: float = 2e3        # bins this close to the LO are not detected (DC spike;
     dc_guard_bins: float = 3.0      # whichever is wider: the residue after DC removal spreads ~3 bins)
-    start_frac: float = 0.25        # FCME starts from this share of the quietest bins
+    start_frac: float = 0.10        # FCME starts from this share of the quietest bins (low: a wide
+                                    # signal can fill most of the span, e.g. Wi-Fi 16.6 of 20 MHz)
     welch_overlap_k: float = 0.95   # independent averages per Welch average (Hann, 50 % overlap)
 
 
@@ -61,6 +65,8 @@ class Detection:
     snr_db: float                   # strongest bin over the local floor
     n_bins: int
     spur: bool = False              # at one of the HackRF's own carriers (receiver profile)
+    wide: bool = False              # one wideband signal (merged across notches / DC gap)
+    at_edge: bool = False           # touches the edge of the span: it may continue beyond
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -103,6 +109,46 @@ def shape_for(profile: dict | None, frame: SpectrumFrame) -> np.ndarray | None:
     return np.interp(off, s["offset_frac"], s["shape_db"])
 
 
+def wide_regions(flat_db: np.ndarray, valid: np.ndarray, factor: float, cfg: "DetectorConfig",
+                 window: int) -> np.ndarray:
+    """Bins of wide signals (at least half the trend window) whose inside stands clearly
+    (min_snr_db) over the floor just outside their edges. Small notches inside (Wi-Fi's
+    empty centre subcarrier, the DC gap at the LO) are closed. A tilted floor's high side
+    is not one: it rises gradually, so inside and just outside differ little."""
+    _, clean = fcme(10 ** (flat_db / 10), factor, cfg.start_frac, valid)
+    sig = valid & ~clean
+    if not sig.any():
+        return np.zeros(len(flat_db), bool)
+    sig = binary_closing(sig, structure=np.ones(max(3, window // 8)))
+    lab, n = label(sig)
+    out = np.zeros(len(flat_db), bool)
+    edge = max(3, window // 4)
+    for k in range(1, n + 1):
+        idx = np.flatnonzero(lab == k)
+        a, b = idx[0], idx[-1]
+        if b - a + 1 < window // 2:
+            continue
+        trim = (b - a + 1) // 10
+        inner = flat_db[a + trim:b - trim + 1]
+        outside = np.r_[np.arange(max(0, a - edge), a), np.arange(b + 1, min(len(flat_db), b + 1 + edge))]
+        outside = outside[clean[outside]] if len(outside) else outside
+        if len(outside) == 0:             # fills the span: compare with the quietest bins
+            ref = np.percentile(flat_db[valid], 5)
+        else:
+            ref = np.median(flat_db[outside])
+        if np.median(inner) - ref >= cfg.min_snr_db:
+            # near the span's edge there is no "outside" on that side: it runs to the edge
+            # (only if the bins between it and the edge are not noise)
+            vi = np.flatnonzero(valid)
+            mostly_signal = lambda part: len(part) == 0 or part.mean() < 0.2
+            if a - vi[0] <= edge and mostly_signal(clean[vi[0]:a]):
+                a = 0
+            if vi[-1] - b <= edge and mostly_signal(clean[b + 1:vi[-1] + 1]):
+                b = len(flat_db) - 1
+            out[a:b + 1] = True
+    return out
+
+
 def local_floor(p_db: np.ndarray, clean: np.ndarray, window: int) -> np.ndarray:
     """Floor per bin from the noise bins only: gaps (signals) are filled by
     interpolation, then a running median follows slow changes."""
@@ -128,10 +174,17 @@ def detect(frame: SpectrumFrame, cfg: DetectorConfig | None = None, shape_db: np
     k_eff = max(1.0, frame.n_averages * cfg.welch_overlap_k)
     factor = threshold_factor(cfg.pfa, k_eff)
     trend = np.zeros_like(flat_db)
+    wide = np.zeros(len(f), bool)
     if cfg.trend_window_frac > 0:
         w = max(5, int(len(f) * cfg.trend_window_frac))
-        trend = uniform_filter1d(percentile_filter(np.where(valid, flat_db, np.median(flat_db)), 25, size=w,
-                                                   mode="nearest"), size=max(3, w // 4), mode="nearest")
+        wide = wide_regions(flat_db, valid, factor, cfg, w)
+        base = np.where(valid, flat_db, np.median(flat_db))
+        keep = valid & ~wide
+        if wide.any() and keep.sum() >= 8:      # the trend comes from around wide signals, not from them
+            idx = np.arange(len(f))
+            base = np.interp(idx, idx[keep], flat_db[keep])
+        trend = uniform_filter1d(percentile_filter(base, 25, size=w, mode="nearest"), size=max(3, w // 4),
+                                 mode="nearest")
         trend -= np.median(trend)
     x = 10 ** ((flat_db - trend) / 10)
     _, clean = fcme(x, factor, cfg.start_frac, valid)
@@ -177,6 +230,35 @@ def detect(frame: SpectrumFrame, cfg: DetectorConfig | None = None, shape_db: np
         return split(a, a + best - 1) + split(a + best + 1, b)
 
     det = [p for a, b in det for p in split(a, b)]
+    # One wide signal is one detection: inside a wide region, join neighbouring pieces
+    # separated by a NOTCH (OFDM's empty centre subcarrier, the DC gap at the LO, ripple):
+    # the low part between them is narrow next to the pieces and both sides have a similar
+    # level. Two stations whose skirts touch have a broad valley between them: kept apart.
+    wide_lab, _ = label(wide)
+    det.sort()
+    merged_det: list[list[int]] = []
+    for a, b in det:
+        if merged_det:
+            pa, pb = merged_det[-1]
+            k = wide_lab[(a + b) // 2]
+            if k and k == wide_lab[(pa + pb) // 2]:
+                left, right = sm[pa:pb + 1], sm[a:b + 1]
+                lvl_l, lvl_r = np.median(left), np.median(right)
+                low = min(lvl_l, lvl_r) - 3.0
+                valley = np.flatnonzero(np.r_[sm[pa:b + 1] < low] | ~valid[pa:b + 1])
+                # the low run that contains the gap between the two pieces
+                gap_mid = pb + 1 - pa
+                run = 0
+                if len(valley):
+                    lab_v, _ = label(np.isin(np.arange(b - pa + 1), valley))
+                    lv = lab_v[min(gap_mid, len(lab_v) - 1)] or lab_v[max(gap_mid - 1, 0)]
+                    run = int((lab_v == lv).sum()) if lv else 0
+                if run <= 0.1 * min(pb - pa + 1, b - a + 1) and abs(lvl_l - lvl_r) <= 6.0:
+                    merged_det[-1] = [pa, max(pb, b)]
+                    continue
+        merged_det.append([a, b])
+    det = merged_det
+    first_valid, last_valid = np.flatnonzero(valid)[[0, -1]] if valid.any() else (0, len(f) - 1)
     out = []
     for a, b in det:
         seg = slice(a, b + 1)
@@ -184,10 +266,14 @@ def detect(frame: SpectrumFrame, cfg: DetectorConfig | None = None, shape_db: np
         k = a + int(np.argmax(snr[seg]))
         fc = float(np.sum(f[seg] * w) / np.sum(w))
         spur = any(abs(fc - s) <= max(3 * df, 2e3) for s in spurs_hz)
+        is_wide = bool(wide[(a + b) // 2])
+        if is_wide:     # the peak of a noise-like wide signal is a random spike: report its mean level
+            k = a + int(np.argmin(np.abs(snr[seg] - np.median(snr[seg]))))
         out.append(Detection(f_lo_hz=float(f[a] - df / 2), f_hi_hz=float(f[b] + df / 2), f_center_hz=fc,
                              bandwidth_hz=float((b - a + 1) * df), peak_dbfs=round(float(p_db[k]), 1),
-                             snr_db=round(float(snr[k]), 1), n_bins=b - a + 1, spur=spur))
+                             snr_db=round(float(snr[k]), 1), n_bins=b - a + 1, spur=spur, wide=is_wide,
+                             at_edge=bool(a <= first_valid + 1 or b >= last_valid - 1)))
     info = {"flat_db": flat_db, "floor_db": floor_db, "clean": clean, "snr_db": snr, "valid": valid,
             "threshold_db": thr_db, "statistical_threshold_db": 10 * np.log10(factor), "k_eff": k_eff,
-            "floor_dbfs": float(np.median(floor_db))}
+            "floor_dbfs": float(np.median(floor_db)), "wide": wide}
     return out, info

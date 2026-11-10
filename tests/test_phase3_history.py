@@ -88,7 +88,11 @@ def test_inspection_is_saved_with_iq(tmp_path):
         rid = c.post("/api/recordings/synthetic").json()["id"]
         c.post("/api/session", json={"recording_id": rid})
         r1 = c.post("/api/session/inspect", json={"f_hz": 100.3e6, "bw_hz": 2e3}).json()
-        assert r1["history"]["status"] == "new" and r1["observation_id"] >= 1
+        # not saved automatically: a preview of the history match, kept in this session's list
+        assert r1["history"]["status"] == "new" and r1["observation_id"] is None and not r1["saved"]
+        assert [x["key"] for x in c.get("/api/session/inspections").json()] == [r1["series_key"]]
+        r1 = {**r1, **c.post(f"/api/session/inspections/{r1['series_key']}/save", json={}).json()}
+        assert r1["observation_id"] >= 1 and r1["saved"]
         rec = SigMFRecording.open(r1["iq_path"])
         assert rec.datatype == "cf32_le" and abs(rec.settings.center_freq_hz - 100.3e6) < 1
         x = rec.read(0, rec.n_samples).samples
@@ -98,6 +102,7 @@ def test_inspection_is_saved_with_iq(tmp_path):
         assert 10 * np.log10(X[max(k - 2, 0):k + 3].sum()) == pytest.approx(-50, abs=1)
         r2 = c.post("/api/session/inspect", json={"f_hz": 100.3e6, "bw_hz": 2e3}).json()
         assert r2["history"]["status"] == "known" and len(r2["history"]["previous"]) == 1
+        c.post(f"/api/session/inspections/{r2['series_key']}/save", json={})
         assert c.get("/api/history", params={"f_hz": 100.3e6, "bw_hz": 2e3}).json()["profile"]["n_observations"] == 2
         # detector tracks are saved when the session ends, and the next session sees them as known
         c.post("/api/session/control", json={"playing": True})
