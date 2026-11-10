@@ -50,6 +50,7 @@ SYMBOL_MIN_SNR_DB = 12.0        # ... and this SNR
 PHASE_MIN_SHARPNESS = 2.0       # phase-state hint only when one order's line is clearly sharper
 EDGE_FRAC = 0.35                # signal reaching this far into the analysed channel (|f| / fs_channel) ...
 WIDER_RATIO = 1.3               # ... or an OBW this many times the requested width = wider than asked
+NOISE_BURST_RATIO = 3.0         # timed bursts must be at least this many times more frequent than noise's own
 FOUND_SNR_DB = 6.0              # below this (and no clear bursts) there is no reliable signal
 FOUND_BURST_DB = 10.0           # ... a bursty signal counts if its pulses stand this far over the noise
 MIN_SYMBOLS_PER_PULSE = 20      # a symbol-rate line needs many symbols inside each pulse (else it is the pulse train)
@@ -236,6 +237,23 @@ def _fill_runs(mask: np.ndarray, value: bool, min_len: int) -> np.ndarray:
             if b - a < min_len:
                 out[a:b] = True
     return out
+
+
+def _band_filter(fa: np.ndarray, cutoff: float) -> np.ndarray:
+    """The signal's band: flat to the cutoff, then a cosine roll-off to 2x (a sharp edge would ring)."""
+    return np.where(fa <= cutoff, 1.0, np.where(fa < 2 * cutoff, np.cos(np.pi / 2 * (fa - cutoff) / cutoff) ** 2, 0.0))
+
+
+def _noise_burst_rate(fsc: float, cutoff: float, noise: float, w_sm: int, noise_power: float, min_run: int) -> float:
+    """Bursts per second that noise ALONE produces with these settings (density `noise` per Hz,
+    the same band filter, smoothing, threshold and gap rules). Simulated on <= 0.1 s."""
+    n = int(min(max(0.05 * fsc, 1 << 14), 2_000_000))
+    rng = np.random.default_rng(12345)
+    z = np.sqrt(noise * fsc / 2) * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+    Z = sp_fft.fft(z, workers=-1) * _band_filter(np.abs(np.fft.fftfreq(n, 1 / fsc)), cutoff)
+    env = _mavg(np.abs(sp_fft.ifft(Z, workers=-1)) ** 2, w_sm)
+    b, _ = _bursts(env, fsc, noise_power, min_run=min_run, frames=False)
+    return b.count / (n / fsc)
 
 
 def _bursts(env: np.ndarray, fs_env: float, noise_power: float, min_run: int = MIN_RUN,
@@ -455,7 +473,7 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     Y = sp_fft.fft(yc, workers=-1)                     # the signal centred at 0 Hz
     fa = np.abs(np.fft.fftfreq(len(y), 1 / fsc))
     # flat to the cutoff, then a cosine roll-off to 2x: a sharp edge would ring between bursts
-    Y *= np.where(fa <= cutoff, 1.0, np.where(fa < 2 * cutoff, np.cos(np.pi / 2 * (fa - cutoff) / cutoff) ** 2, 0.0))
+    Y *= _band_filter(fa, cutoff)
     yb = sp_fft.ifft(Y, workers=-1).astype(np.complex64)   # the signal's band only, centred at 0 Hz
     env = _mavg(np.abs(yb) ** 2, ENV_WIN)
     noise_power = noise * 3 * cutoff                   # noise power in that band (flat 2x cutoff + roll-off)
@@ -473,7 +491,7 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     noise_like = bool(flatness is not None and flatness >= NOISE_LIKE_FLATNESS and spread >= NOISE_LIKE_CV
                       and carrier < NOISE_LIKE_CARRIER and obw >= 100e3)
     min_run = max(MIN_RUN, int(fsc / cutoff))
-    env_b = env
+    env_b, w_sm = env, ENV_WIN
     if noise_like:
         w_sm = max(ENV_WIN, int(PACKET_SMOOTH_S / 2 * fsc))
         env_b = _mavg(np.abs(yb) ** 2, w_sm)
@@ -482,6 +500,19 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     bursts, on = _bursts(env_b, fsc, noise_power, min_run=min_run, frames=not noise_like)
     if noise_like:
         bursts.unit = "packet"
+    # Are these bursts real, or the noise crossing the threshold? Run the same burst detection
+    # on noise alone (same density, filter, smoothing and threshold) and compare the rates. A weak
+    # signal once gave "23 434 pulses" of ~1 us: exactly what the noise there produces.
+    bursts_timed = True
+    if not bursts.continuous and bursts.count:
+        rate = bursts.count / (len(y) / fsc)
+        noise_rate = _noise_burst_rate(fsc, cutoff, noise, w_sm, noise_power, min_run)
+        if rate < NOISE_BURST_RATIO * noise_rate:
+            bursts_timed = False
+            notes.append(f"Burst timing not measurable: {rate:.0f} bursts/s found, but noise alone at this level "
+                         f"crosses the threshold {noise_rate:.0f} times/s with the same settings. The signal is "
+                         "too weak for its bursts to be timed; raise the gain or move closer.")
+            bursts = Bursts(False, 0, float(on.mean()), unit=bursts.unit)
     if snr < 10:
         notes.append(f"Weak signal ({snr:.0f} dB SNR): bandwidth and burst timing are less reliable.")
     # 4. instantaneous frequency (Hz from the centre), on the signal's own band: outside
@@ -504,7 +535,7 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     # are not a symbol rate; the information is in the pulse timing.
     ook = bool(not bursts.continuous and bursts.count >= 3 and carrier >= AM_MIN_CARRIER and not partial)
     found = bool(mine.any() and (snr >= FOUND_SNR_DB or (
-        not bursts.continuous and bursts.on_power_dbfs is not None
+        bursts_timed and not bursts.continuous and bursts.on_power_dbfs is not None
         and bursts.on_power_dbfs - 10 * np.log10(noise_power) >= FOUND_BURST_DB)))
     line = None if (const_env or am_depth is not None or ook or not found or partial or noise_like
                     or snr < SYMBOL_MIN_SNR_DB) else _symbol_rate(ys, fsc, max(obw, 1e3))

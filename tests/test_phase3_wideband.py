@@ -83,3 +83,14 @@ def test_narrowband_signals_are_not_called_noise_like():
     assert not inspect(noise + fm, 2e6, 0.0, 200e3).noise_like       # constant envelope
     tone = 10 ** (-30 / 20) * np.exp(2j * np.pi * 1e3 * t)
     assert not inspect(noise + tone, 2e6, 1e3, 2e3).noise_like       # a carrier
+
+
+def test_weak_wideband_signal_does_not_count_noise_spikes():
+    """A weak OFDM channel (about 5 dB SNR): its envelope only crosses the threshold in
+    noise-length spikes. That must not be reported as thousands of pulses."""
+    x, _, _ = wifi_scene(0.0, -44, -45, FS, 0.2, seed=8)
+    r = inspect(x, FS, 0.0, 20e6, FC)
+    b = r.bursts
+    assert b.count < 200
+    if r.signal_found and b.count == 0 and not b.continuous:
+        assert any("not measurable" in n for n in r.notes)
