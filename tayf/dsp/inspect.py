@@ -50,6 +50,7 @@ SYMBOL_MIN_SNR_DB = 12.0        # ... and this SNR
 PHASE_MIN_SHARPNESS = 2.0       # phase-state hint only when one order's line is clearly sharper
 EDGE_FRAC = 0.35                # signal reaching this far into the analysed channel (|f| / fs_channel) ...
 WIDER_RATIO = 1.3               # ... or an OBW this many times the requested width = wider than asked
+PACKETIZE_RATIO = 5.0           # pulses merging >= 5x under ~8 us smoothing = fading inside packets
 NOISE_BURST_RATIO = 3.0         # timed bursts must be at least this many times more frequent than noise's own
 FOUND_SNR_DB = 6.0              # below this (and no clear bursts) there is no reliable signal
 FOUND_BURST_DB = 10.0           # ... a bursty signal counts if its pulses stand this far over the noise
@@ -391,6 +392,22 @@ def _symbol_rate(y: np.ndarray, fs: float, obw: float) -> tuple[float, float] | 
     return (float(f[k]), float(line_db)) if line_db > SYMBOL_LINE_DB else None
 
 
+def _line_db_at(y: np.ndarray, fs: float, f0: float) -> float | None:
+    """Strength of the |y|^2 spectral line at f0 over its surroundings (+-20 % of f0), in dB."""
+    if len(y) < 4096:
+        return None
+    e = np.abs(y) ** 2
+    e = e - e.mean()
+    n = 1 << int(np.ceil(np.log2(len(e))))
+    spec = np.abs(np.fft.rfft(e * np.hanning(len(e)), n))
+    f = np.fft.rfftfreq(n, 1 / fs)
+    near = (np.abs(f - f0) < 0.2 * f0) & (np.abs(f - f0) > 3 * fs / n)
+    if near.sum() < 8:
+        return None
+    k = np.argmin(np.abs(f - f0))
+    return float(20 * np.log10(spec[max(k - 2, 0):k + 3].max() / (np.median(spec[near]) + 1e-20)))
+
+
 def _constellation(y: np.ndarray, fs: float, rs: float) -> tuple[np.ndarray, int, float]:
     """Sample at the symbol instants, then remove the residual frequency and phase.
 
@@ -492,6 +509,7 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
                       and carrier < NOISE_LIKE_CARRIER and obw >= 100e3)
     min_run = max(MIN_RUN, int(fsc / cutoff))
     env_b, w_sm = env, ENV_WIN
+    packetized = False
     if noise_like:
         w_sm = max(ENV_WIN, int(PACKET_SMOOTH_S / 2 * fsc))
         env_b = _mavg(np.abs(yb) ** 2, w_sm)
@@ -500,6 +518,21 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     bursts, on = _bursts(env_b, fsc, noise_power, min_run=min_run, frames=not noise_like)
     if noise_like:
         bursts.unit = "packet"
+    # Fragmentation test (data-driven, for wide signals not caught by the noise-like check, e.g.
+    # real Wi-Fi mixing OFDM and DSSS packets): if smoothing the envelope over ~one OFDM symbol
+    # merges the "pulses" into at least 5x fewer bursts, the fine structure was fading inside
+    # packets, so report packets. Real pulse trains (key fobs: ~1 ms gaps) are not merged.
+    elif not bursts.continuous and bursts.count > 20 and obw >= 100e3:
+        w2 = max(ENV_WIN, int(PACKET_SMOOTH_S / 2 * fsc))
+        mr2 = max(min_run, int(PACKET_SMOOTH_S * fsc))
+        b2, on2 = _bursts(_mavg(np.abs(yb) ** 2, w2), fsc, noise_power, min_run=mr2, frames=False)
+        if b2.count and bursts.count >= PACKETIZE_RATIO * b2.count:
+            notes.append(f"The envelope fades many times inside each burst ({bursts.count} short pulses merge into "
+                         f"{b2.count} bursts when smoothed over {PACKET_SMOOTH_S * 1e6:.0f} us): activity is "
+                         "measured per packet.")
+            bursts, on, w_sm, min_run = b2, on2, w2, mr2
+            bursts.unit = "packet"
+            packetized = True
     # Are these bursts real, or the noise crossing the threshold? Run the same burst detection
     # on noise alone (same density, filter, smoothing and threshold) and compare the rates. A weak
     # signal once gave "23 434 pulses" of ~1 us: exactly what the noise there produces.
@@ -537,9 +570,18 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     found = bool(mine.any() and (snr >= FOUND_SNR_DB or (
         bursts_timed and not bursts.continuous and bursts.on_power_dbfs is not None
         and bursts.on_power_dbfs - 10 * np.log10(noise_power) >= FOUND_BURST_DB)))
-    line = None if (const_env or am_depth is not None or ook or not found or partial or noise_like
+    # an envelope that fades inside its bursts (multicarrier-like) gives no trustworthy symbol line
+    line = None if (const_env or am_depth is not None or ook or not found or partial or noise_like or packetized
                     or snr < SYMBOL_MIN_SNR_DB) else _symbol_rate(ys, fsc, max(obw, 1e3))
     rs, line_db = line if line else (None, None)
+    if rs is not None and not bursts.continuous and (~on).sum() >= 4096:
+        # a real symbol-rate line exists only while the signal is on; one that is also there in
+        # the gaps comes from the receiver (spurs beating together), not from symbols
+        off_db = _line_db_at(yc[~on], fsc, rs)
+        if off_db is not None and off_db > SYMBOL_LINE_DB - 3:
+            notes.append(f"A |x|^2 line at {rs / 1e3:.1f} kHz was ignored: it is also there between the bursts "
+                         f"({off_db:.0f} dB), so it comes from the receiver (e.g. spurs beating), not from symbols.")
+            rs = line_db = None
     if rs is not None and rs * len(ys) / fsc < MIN_SYMBOLS_TOTAL:     # too few symbols to trust the line
         notes.append(f"A |x|^2 line at {rs:.0f} Hz was ignored: the capture holds only about "
                      f"{rs * len(ys) / fsc:.0f} symbols at that rate (needs {MIN_SYMBOLS_TOTAL}).")
