@@ -25,6 +25,10 @@ def main() -> None:
     d.add_argument("--per-class", type=int, default=2000)
     d.add_argument("--seed", type=int, default=0)
 
+    fe = sub.add_parser("ml-features", help="Extract modulation features for a dataset (Phase 4)")
+    fe.add_argument("--data", default="data/ml/synthetic_v1")
+    fe.add_argument("--workers", type=int, default=None)
+
     r = sub.add_parser("import-raw", help="Add SigMF metadata to a raw I/Q file (e.g. hackrf_transfer)")
     r.add_argument("path")
     r.add_argument("--fc", type=float, required=True, help="Center frequency in Hz")
@@ -52,6 +56,9 @@ def main() -> None:
     elif a.cmd == "ml-synth":
         from .ml.dataset import generate_synthetic
         print(generate_synthetic(a.out, a.per_class, a.seed))
+    elif a.cmd == "ml-features":
+        from .ml.dataset import extract_features
+        extract_features(a.data, a.workers)
     elif a.cmd == "import-raw":
         from .core.models import ReceiverSettings
         from .core.sigmf_io import import_raw

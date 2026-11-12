@@ -51,6 +51,7 @@ PHASE_MIN_SHARPNESS = 2.0       # phase-state hint only when one order's line is
 EDGE_FRAC = 0.35                # signal reaching this far into the analysed channel (|f| / fs_channel) ...
 WIDER_RATIO = 1.3               # ... or an OBW this many times the requested width = wider than asked
 PACKETIZE_RATIO = 5.0           # pulses merging >= 5x under ~8 us smoothing = fading inside packets
+FSK_MIN_DWELL = 0.7             # share of on-time near an FSK level for an FSK hint (analog FM sweeps between its extremes)
 NOISE_BURST_RATIO = 3.0         # timed bursts must be at least this many times more frequent than noise's own
 FOUND_SNR_DB = 6.0              # below this (and no clear bursts) there is no reliable signal
 FOUND_BURST_DB = 10.0           # ... a bursty signal counts if its pulses stand this far over the noise
@@ -344,7 +345,14 @@ def _fsk_levels(inst_f: np.ndarray, on: np.ndarray, width_hz: float) -> list[flo
     peaks, _ = sps.find_peaks(hist, height=0.15 * hist.max(), distance=6, prominence=0.1 * hist.max())
     levels = [round(float((edges[i] + edges[i + 1]) / 2), 1) for i in peaks]
     # levels closer than a quarter of the signal's width are one level smeared by noise
-    return levels if len(levels) >= 2 and min(np.diff(levels)) > 0.25 * width_hz else levels[:1]
+    if not (len(levels) >= 2 and min(np.diff(levels)) > 0.25 * width_hz):
+        return levels[:1]
+    # FSK DWELLS on its levels (a whole symbol each); analog FM with tone-like audio also
+    # piles up at its two extremes (a sine's arcsine distribution) but keeps sweeping between
+    # them: require most of the on-time near a level (FM <= ~0.66, 2-FSK >= ~0.8 on synthetic data)
+    lv = np.asarray(levels)
+    near = np.min(np.abs(v[:, None] - lv[None, :]), axis=1) < 0.2 * np.min(np.diff(lv))
+    return levels if near.mean() >= FSK_MIN_DWELL else levels[:1]
 
 
 def _carrier_fraction(f: np.ndarray, p: np.ndarray, noise: float, mine: np.ndarray, sig_power: float) -> float:

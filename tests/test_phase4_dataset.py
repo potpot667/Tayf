@@ -58,3 +58,14 @@ def test_signal_families_are_hypotheses_from_modulation_band_and_width():
     assert [f.name for f in families_for("WBFM", 98.5e6, 180e3)] == ["FM broadcast"]
     assert [f.name for f in families_for("GFSK", 2426e6, 1.1e6)] == ["Bluetooth LE"]
     assert families_for("WBFM", 2426e6, 180e3) == []                 # FM outside the FM band: no family
+
+
+def test_fsk_hint_needs_dwell_so_analog_fm_is_not_called_fsk():
+    """FM with tone-like audio piles up at its two extremes like 2-FSK, but does not dwell there."""
+    fm = fsk = 0
+    for s in range(12):
+        y, m = make_example("WBFM", np.random.default_rng(900 + s), snr_db=20.0, imp=CLEAN)
+        fm += len(inspect(y, m["fs_hz"], 0.0, m["obw_hz"]).fsk_levels_hz or []) >= 2
+        y, m = make_example("2FSK", np.random.default_rng(900 + s), snr_db=20.0, imp=CLEAN)
+        fsk += len(inspect(y, m["fs_hz"], 0.0, m["obw_hz"]).fsk_levels_hz or []) >= 2
+    assert fm == 0 and fsk >= 8, (fm, fsk)

@@ -75,3 +75,38 @@ def load(folder: str | Path, split: str | None = None, labels: list[str] | None 
             keep.append(metas[i])
             xs.append(arr[j, :, 0].astype(np.float32) + 1j * arr[j, :, 1].astype(np.float32))
     return (np.array(xs, np.complex64) if xs else np.zeros((0, SNIPPET_LEN), np.complex64)), keep
+
+
+FEATURES_FILE = "features.csv"
+META_COLUMNS = ["id", "label", "group", "split", "snr_db", "fs_hz", "obw_hz", "airtime"]
+
+
+def extract_features(folder: str | Path, workers: int | None = None, progress=print) -> Path:
+    """Run the shared feature extractor (tayf.ml.features) on every example of a dataset and
+    write <folder>/features.csv: one row per example, the metadata columns META_COLUMNS
+    (same order as index.jsonl) followed by one column per feature."""
+    import csv
+    import time
+
+    from .features import FEATURE_NAMES, extract_many
+
+    folder = Path(folder)
+    x, metas = load(folder)
+    t0 = time.time()
+    feats = extract_many(x, [m["fs_hz"] for m in metas], workers=workers,
+                         progress=(lambda d, n: progress(f"  features {d}/{n}")) if progress else None)
+    out = folder / FEATURES_FILE
+    with open(out, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(META_COLUMNS + FEATURE_NAMES)
+        for m, row in zip(metas, feats):
+            w.writerow([m.get(c) for c in META_COLUMNS] + [f"{v:.6g}" for v in row])
+    if progress:
+        progress(f"{len(metas)} examples, {len(FEATURE_NAMES)} features, {time.time() - t0:.0f} s -> {out}")
+    return out
+
+
+def load_features(folder: str | Path):
+    """The features table as a pandas DataFrame (metadata columns + feature columns)."""
+    import pandas as pd
+    return pd.read_csv(Path(folder) / FEATURES_FILE)
