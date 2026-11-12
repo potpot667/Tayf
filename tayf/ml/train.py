@@ -48,3 +48,10 @@ def evaluate(model, df, split: str = "val", features: list[str] | None = None) -
     return {"split": split, "acc": float(np.mean(pred == y)), "classes": classes, "per_class": per_class,
             "cm": cm, "cm_norm": cm_norm, "by_snr": by_snr, "y": y, "pred": pred,
             "confidence": proba.max(1), "snr": snr}
+
+
+# Features minus those that mostly encode the GENERATOR's choices rather than the modulation:
+# airtime (the generator decides per class how often a signal is bursty; notebook 05 section 6b
+# shows the forest misreads bursty analog FM/AM with it and not without it).
+SHORTCUT_FEATURES = ["airtime"]
+CLASSIFIER_FEATURES = [f for f in FEATURE_NAMES if f not in SHORTCUT_FEATURES]

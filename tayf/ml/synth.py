@@ -118,9 +118,15 @@ def _fit(x: np.ndarray, n: int, rng) -> np.ndarray:
     return x[a:a + n]
 
 
+_FORCE_BURSTY: bool | None = None     # set by make_example(force_bursty=...) for counterfactual tests
+
+
 def _bursty(x: np.ndarray, rng, p: float, min_len: int) -> tuple[np.ndarray, np.ndarray, bool]:
     n = len(x)
-    if rng.random() >= p:
+    u = rng.random()
+    if _FORCE_BURSTY is not None:
+        p = 1.0 if _FORCE_BURSTY else 0.0
+    if u >= p:
         return x, np.ones(n, bool), False
     on = packets(rng, n, min_len)
     ramp = max(2, min_len // 20)
@@ -295,9 +301,22 @@ def group_impairments(rng) -> dict:
             "compression": bool(rng.random() < 0.05), "compression_db": float(rng.uniform(0.5, 3))}
 
 
-def make_example(label: str, rng, snr_db: float | None = None, imp: dict | None = None):
-    """(I/Q complex64 of SNIPPET_LEN, metadata dict) for one example of `label`."""
-    c = GENERATORS[label](rng)
+def make_example(label: str, rng, snr_db: float | None = None, imp: dict | None = None,
+                 force_bursty: bool | None = None):
+    """(I/Q complex64 of SNIPPET_LEN, metadata dict) for one example of `label`.
+
+    force_bursty (counterfactual tests, not the training set): True = every signal comes in
+    packets/bursts (analog AM/FM too, like push-to-talk keying), False = every packet-capable
+    signal is continuous. OOK keeps its on/off keying (that IS its modulation); Noise is unchanged."""
+    global _FORCE_BURSTY
+    _FORCE_BURSTY = force_bursty
+    try:
+        c = GENERATORS[label](rng)
+    finally:
+        _FORCE_BURSTY = None
+    if force_bursty and label in ("AM", "WBFM", "NBFM"):
+        x_, on_, _ = _bursty(c.x, rng, 1.0, SNIPPET_LEN // 16)
+        c = Clean(_unit(x_, on_), c.fs, on_, {**c.params, "bursty": True})
     x, fs, on = c.x.astype(complex), c.fs, c.on
     imp = dict(imp or group_impairments(rng))
     noise_only = label == "Noise"
