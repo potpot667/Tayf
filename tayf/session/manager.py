@@ -550,7 +550,10 @@ class SessionManager:
         job = self.arm_job
         if job is None:
             return {"state": "idle"}
-        st = {**job["status"], "f_hz": job["f_hz"], "bw_hz": job["bw_hz"], "mode": job["mode"],
+        status = dict(job["status"])
+        if status.get("state") == "done" and job["result"] is None and not job["error"]:
+            status["state"] = "measuring"       # the trigger is done, the measurement is not yet
+        st = {**status, "f_hz": job["f_hz"], "bw_hz": job["bw_hz"], "mode": job["mode"],
               "elapsed_s": round(time.monotonic() - job["started"], 1), "timeout_s": job["timeout_s"],
               "error": job["error"]}
         if job["result"] is not None:
