@@ -33,6 +33,9 @@ from ..sources.sweep import HackRFSweep, SimSweep, SweepSource, check_range
 from ..store.db import Store
 from ..store.history import origin_of
 
+CLIP_DETECT_PCT = 0.01              # frames clipping more than this are not used for detection
+CLIP_MEMORY_S = 3.0                 # receiver status remembers clipping this long
+HOLD_S = 0.3                        # detection runs on a peak-hold of this much recent spectrum
 MAX_SAMPLES_PER_FRAME = 262_144     # caps CPU per frame at high sample rates
 NFFT_CHOICES = (256, 512, 1024, 2048, 4096, 8192, 16384)
 
@@ -197,7 +200,18 @@ class SessionManager:
             shape = self._shape_cache[key]
         spurs = [c["freq_hz"] for c in (self._profile or {}).get("internal_carriers", [])]
         lo = None if a.mode == "scan" else frame.center_freq_hz
-        dets, info = detect(frame, self.det_cfg, shape_db=shape, spurs_hz=spurs, lo_hz=lo)
+        # Detect on a short peak-hold (the last HOLD_S of frames): a bursty signal (Wi-Fi at a
+        # few % airtime) leaves only pieces of packets in one 13 ms frame, but its full shape
+        # within 0.3 s. Scans are already averages of whole sweeps; paused views have no new frames.
+        n_held = 1
+        if a.mode != "scan" and track and self.health.get("clip_pct", 0) > CLIP_DETECT_PCT:
+            # a clipped frame's spectrum holds false lines (splatter): not used for detection
+            self.det_clipped = getattr(self, "det_clipped", 0) + 1
+            self._det_last_t = now
+            return
+        if a.mode != "scan" and track:
+            frame, n_held = self._held(frame)
+        dets, info = detect(frame, self.det_cfg, shape_db=shape, spurs_hz=spurs, lo_hz=lo, n_held=n_held)
         if track:
             span = (float(frame.freqs_hz[0]), float(frame.freqs_hz[-1]))
             pairs = self.tracker.update(dets, frame.time.timestamp(), span)
@@ -210,6 +224,22 @@ class SessionManager:
         self.det_rev += 1
         self._det_cost_s = time.perf_counter() - t0
         self._det_last_t = now
+
+    def _held(self, frame: SpectrumFrame) -> tuple[SpectrumFrame, int]:
+        """Bin-wise maximum of the frames of the last HOLD_S on the same grid (reset on a
+        retune, a new rate/FFT size or a recording seek)."""
+        key = (len(frame.freqs_hz), round(float(frame.freqs_hz[0])), float(frame.freqs_hz[1] - frame.freqs_hz[0]))
+        t = frame.time.timestamp()
+        h = getattr(self, "_hold", None)
+        if h is None or h["key"] != key or t < h["frames"][-1][0]:
+            h = self._hold = {"key": key, "frames": []}
+        h["frames"].append((t, frame.power_dbfs))
+        h["frames"] = [(tt, p) for tt, p in h["frames"] if t - tt <= HOLD_S]
+        if len(h["frames"]) == 1:
+            return frame, 1
+        held = np.max(np.stack([p for _, p in h["frames"]]), axis=0)
+        return SpectrumFrame(frame.freqs_hz, held, frame.rbw_hz, frame.center_freq_hz, frame.time,
+                             frame.offset_s, frame.n_averages), len(h["frames"])
 
     def _origin(self, a: ActiveSession) -> str:
         return origin_of(a.source.settings.hardware)
@@ -766,6 +796,16 @@ class SessionManager:
     def _to_frame(self, a: ActiveSession, block: IQBlock) -> SpectrumFrame:
         block.samples = block.samples[:MAX_SAMPLES_PER_FRAME]
         self.health = measure_health(block)
+        # Bursty overload (a router next to the antenna) clips only the frames that catch a
+        # packet: remember the last CLIP_MEMORY_S so the receiver status cannot miss it
+        # (the AGC still reacts to the current frame only).
+        now = time.monotonic()
+        hist = getattr(self, "_clip_hist", [])
+        hist = [(t, c) for t, c in hist if now - t <= CLIP_MEMORY_S] + [(now, self.health["clip_pct"])]
+        self._clip_hist = hist
+        clipped = [c for _, c in hist if c > CLIP_DETECT_PCT]
+        self.health["clip_recent_pct"] = round(max(c for _, c in hist), 3)
+        self.health["clipped_frames_pct"] = round(100 * len(clipped) / len(hist), 1)
         if a.mode == "live":
             self._agc_step(a)
         if a.playback.dc_remove:

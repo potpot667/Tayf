@@ -1947,6 +1947,8 @@ function rxItems() {
   if (!st?.active) return [];
   const it = [], h = st.health || {}, mode = st.mode;
   if (mode !== "scan" && h.level_dbfs != null) {
+    if (h.level_hint !== "clipping" && h.clipped_frames_pct > 0 && mode === "live")
+      it.push({ s: 3, t: "Possible overload (bursty)", d: `${h.clipped_frames_pct} % of the frames in the last 3 s clipped (up to ${h.clip_recent_pct.toFixed(2)} % of samples at full scale). A strong bursty transmitter nearby (Wi-Fi router, phone) overloads the 8-bit converter during its packets: false lines appear across the band, and those frames are left out of detection. Lower the VGA (then the LNA) until this disappears.` });
     if (h.level_hint === "clipping")
       it.push({ s: 3, t: "Possible overload", d: `${h.clip_pct.toFixed(2)} % of samples are at full scale (ADC ${h.level_dbfs.toFixed(1)} dBFS). Clipping creates false signals across the band. Lower the VGA, then the LNA; keep the amp off.` + (mode === "recording" ? " (This recording was made like that.)" : "") });
     else if (h.level_hint === "low")

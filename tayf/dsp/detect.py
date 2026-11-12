@@ -72,10 +72,20 @@ class Detection:
         return asdict(self)
 
 
-def threshold_factor(pfa: float, k_eff: float) -> float:
-    """Power ratio over the noise mean that averaged noise exceeds with probability pfa."""
+def threshold_factor(pfa: float, k_eff: float, n_held: int = 1) -> float:
+    """Power ratio over the noise mean that averaged noise exceeds with probability pfa.
+
+    n_held > 1: the spectrum is a peak-hold (bin-wise maximum) of n_held frames. The noise
+    in each bin is then the largest of n Gamma(K) draws: it sits higher and spreads less.
+    FCME's floor is the mean of the held noise bins, so the factor is the held noise's
+    (1 - pfa) quantile, Q((1 - pfa)^(1/n)), over its mean E[max] (both from Gamma(K))."""
     k = max(k_eff, 1.0)
-    return float(gamma.ppf(1 - pfa, a=k, scale=1 / k))
+    if n_held <= 1:
+        return float(gamma.ppf(1 - pfa, a=k, scale=1 / k))
+    q = gamma.ppf((1 - pfa) ** (1 / n_held), a=k, scale=1 / k)
+    u = (np.arange(400) + 0.5) / 400
+    mean_max = float(np.mean(gamma.ppf(u ** (1 / n_held), a=k, scale=1 / k)))
+    return float(q / mean_max)
 
 
 def fcme(x: np.ndarray, factor: float, start_frac: float = 0.25, valid: np.ndarray | None = None,
@@ -110,7 +120,7 @@ def shape_for(profile: dict | None, frame: SpectrumFrame) -> np.ndarray | None:
 
 
 def wide_regions(flat_db: np.ndarray, valid: np.ndarray, factor: float, cfg: "DetectorConfig",
-                 window: int) -> np.ndarray:
+                 window: int, df: float = 0.0) -> np.ndarray:
     """Bins of wide signals (at least half the trend window) whose inside stands clearly
     (min_snr_db) over the floor just outside their edges. Small notches inside (Wi-Fi's
     empty centre subcarrier, the DC gap at the LO) are closed. A tilted floor's high side
@@ -158,7 +168,7 @@ def local_floor(p_db: np.ndarray, clean: np.ndarray, window: int) -> np.ndarray:
 
 
 def detect(frame: SpectrumFrame, cfg: DetectorConfig | None = None, shape_db: np.ndarray | None = None,
-           spurs_hz: list[float] = (), lo_hz: float | None = None) -> tuple[list[Detection], dict]:
+           spurs_hz: list[float] = (), lo_hz: float | None = None, n_held: int = 1) -> tuple[list[Detection], dict]:
     """Detections in one spectrum, plus the intermediate results (for plots and the notebook).
 
     shape_db: receiver floor shape to divide out (shape_for()); lo_hz: where the DC
@@ -172,12 +182,12 @@ def detect(frame: SpectrumFrame, cfg: DetectorConfig | None = None, shape_db: np
     if lo_hz is not None:
         valid &= np.abs(f - lo_hz) > max(cfg.dc_guard_hz, cfg.dc_guard_bins * df)
     k_eff = max(1.0, frame.n_averages * cfg.welch_overlap_k)
-    factor = threshold_factor(cfg.pfa, k_eff)
+    factor = threshold_factor(cfg.pfa, k_eff, n_held)
     trend = np.zeros_like(flat_db)
     wide = np.zeros(len(f), bool)
     if cfg.trend_window_frac > 0:
         w = max(5, int(len(f) * cfg.trend_window_frac))
-        wide = wide_regions(flat_db, valid, factor, cfg, w)
+        wide = wide_regions(flat_db, valid, factor, cfg, w, f[1] - f[0])
         base = np.where(valid, flat_db, np.median(flat_db))
         keep = valid & ~wide
         if wide.any() and keep.sum() >= 8:      # the trend comes from around wide signals, not from them
@@ -253,7 +263,9 @@ def detect(frame: SpectrumFrame, cfg: DetectorConfig | None = None, shape_db: np
                     lab_v, _ = label(np.isin(np.arange(b - pa + 1), valley))
                     lv = lab_v[min(gap_mid, len(lab_v) - 1)] or lab_v[max(gap_mid - 1, 0)]
                     run = int((lab_v == lv).sum()) if lv else 0
-                if run <= 0.1 * min(pb - pa + 1, b - a + 1) and abs(lvl_l - lvl_r) <= 6.0:
+                # narrow next to the LARGER piece: a sliver beside a wide signal joins it; two
+                # similar stations with a broad valley between them stay apart
+                if run <= 0.1 * max(pb - pa + 1, b - a + 1) and abs(lvl_l - lvl_r) <= 6.0:
                     merged_det[-1] = [pa, max(pb, b)]
                     continue
         merged_det.append([a, b])
