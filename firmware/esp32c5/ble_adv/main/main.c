@@ -5,7 +5,7 @@
  *     channel 37 = 2402 MHz (map 0x01), 38 = 2426 MHz (0x02), 39 = 2480 MHz (0x04).
  * Non-connectable, name "TAYF-BLE": phones may list it in a BLE scanner (a handy check).
  *
- * NOT YET COMPILED (ESP-IDF is not installed on the Tayf PC). Needs ESP-IDF >= 5.5,
+ * NOT YET COMPILED (ESP-IDF is not installed on the Tayf PC). Needs ESP-IDF >= 5.5.2 (first release with official ESP32-C5 support),
  * NimBLE enabled (sdkconfig.defaults does this).
  */
 #include "esp_log.h"
@@ -35,7 +35,7 @@ static void adv_start(void)
     struct ble_gap_adv_params p = { 0 };
     p.conn_mode = BLE_GAP_CONN_MODE_NON;
     p.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    p.itvl_min = p.itvl_max = BLE_GAP_ADV_ITVL_MS(TAYF_INTERVAL_MS);
+    p.itvl_min = p.itvl_max = (uint16_t)(TAYF_INTERVAL_MS * 1000 / 625);   /* units of 0.625 ms (BLE spec) */
     p.channel_map = TAYF_CHANNEL_MAP;
     rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER, &p, NULL, NULL);
     ESP_LOGI(TAG, "advertising on map 0x%02x every %d ms: rc=%d", TAYF_CHANNEL_MAP, TAYF_INTERVAL_MS, rc);
@@ -52,7 +52,8 @@ static void host_task(void *arg)
 void app_main(void)
 {
     ESP_ERROR_CHECK(nvs_flash_init());
-    ESP_ERROR_CHECK(nimble_port_init());
+    int err = nimble_port_init();                 /* 0 = OK (int or esp_err_t depending on IDF version) */
+    if (err != 0) { ESP_LOGE(TAG, "nimble_port_init failed: %d", err); return; }
     ble_hs_cfg.sync_cb = on_sync;
     nimble_port_freertos_init(host_task);
 }

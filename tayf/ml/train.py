@@ -10,16 +10,23 @@ import numpy as np
 
 from .features import FEATURE_NAMES
 
+# Features minus those that mostly encode the GENERATOR's choices rather than the modulation:
+# airtime (the generator decides per class how often a signal is bursty; notebook 05 section 6b
+# shows the forest misreads bursty analog FM/AM with it and not without it).
+SHORTCUT_FEATURES = ["airtime"]
+CLASSIFIER_FEATURES = [f for f in FEATURE_NAMES if f not in SHORTCUT_FEATURES]
+
 
 def xy(df, split: str | None = None, features: list[str] | None = None):
     """(X, y, rows) for one split (None = all rows)."""
     d = df if split is None else df[df["split"] == split]
-    cols = features or FEATURE_NAMES
+    cols = features or CLASSIFIER_FEATURES
     return d[cols].to_numpy(np.float32), d["label"].to_numpy(), d
 
 
 def train_rf(df, features: list[str] | None = None, seed: int = 0, **kw):
-    """Random Forest on the train split. Defaults: 300 trees, balanced classes, min 2 per leaf."""
+    """Random Forest on the train split. Defaults: the 22 CLASSIFIER_FEATURES (no airtime; decided
+    2026-11-12, notebook 05 section 6b), 300 trees, balanced classes, min 2 per leaf."""
     from sklearn.ensemble import RandomForestClassifier
     X, y, _ = xy(df, "train", features)
     p = dict(n_estimators=300, min_samples_leaf=2, class_weight="balanced", n_jobs=-1, random_state=seed)
@@ -49,9 +56,3 @@ def evaluate(model, df, split: str = "val", features: list[str] | None = None) -
             "cm": cm, "cm_norm": cm_norm, "by_snr": by_snr, "y": y, "pred": pred,
             "confidence": proba.max(1), "snr": snr}
 
-
-# Features minus those that mostly encode the GENERATOR's choices rather than the modulation:
-# airtime (the generator decides per class how often a signal is bursty; notebook 05 section 6b
-# shows the forest misreads bursty analog FM/AM with it and not without it).
-SHORTCUT_FEATURES = ["airtime"]
-CLASSIFIER_FEATURES = [f for f in FEATURE_NAMES if f not in SHORTCUT_FEATURES]

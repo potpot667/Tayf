@@ -81,10 +81,10 @@ The captured I/Q goes to "This session"; press **☆ Save observation** for the 
 - Bluetooth LE;
 - IEEE 802.15.4 (Thread/Zigbee).
 
-Use **ESP-IDF v5.5 or newer**, which supports the C5. The firmware is in `firmware/esp32c5/`. **It has not been compiled yet:** ESP-IDF is not installed on the Tayf PC. The first-run checks below confirm it.
+Use **ESP-IDF v5.5.2 or newer** (the first release with official ESP32-C5 support). The firmware is in `firmware/esp32c5/`. **It has not been compiled yet:** ESP-IDF is not installed on the Tayf PC. The first-run checks below confirm it.
 
 ### 3.0 ESP-IDF setup (once)
-1. Install ESP-IDF with the Windows installer (Espressif "ESP-IDF Tools Installer", v5.5 or later). It adds an "ESP-IDF PowerShell" shortcut.
+1. Install ESP-IDF with the Windows installer (Espressif "ESP-IDF Tools Installer", v5.5.2 or later). It adds an "ESP-IDF PowerShell" shortcut.
 2. Open it, then:
 ```bash
 cd C:\Users\USER\Desktop\Ali\Projects\Tayf\firmware\esp32c5\wifi_tx

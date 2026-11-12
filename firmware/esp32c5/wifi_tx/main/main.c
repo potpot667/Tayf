@@ -7,7 +7,9 @@
  * (02:54:41:59:46:00, "TAYF"). They join no network and disturb nobody; any Wi-Fi device just
  * ignores them. Low TX power (10 dBm) is plenty at 1-3 m from the HackRF.
  *
- * NOT YET COMPILED (ESP-IDF is not installed on the Tayf PC). Needs ESP-IDF >= 5.5 for the C5.
+ * NOT YET COMPILED (ESP-IDF is not installed on the Tayf PC). Needs ESP-IDF >= 5.5.2 (first release with official ESP32-C5 support).
+ * API checked against ESP-IDF release/v5.5 and master headers (2026-11-12): esp_wifi_config_80211_tx
+ * before esp_wifi_start, esp_wifi_set_max_tx_power after it, frame length 24..1500 bytes.
  * First run: check the boot log for "rate config OK" and confirm the spectrum on Tayf
  * (docs/phase4_real_data_plan.md, section 3.1) BEFORE labelling anything.
  */

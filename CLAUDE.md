@@ -102,6 +102,7 @@ No AM medium-wave coverage, so the AM class is tested on airband. A 50 Ω SMA te
 - Synthetic test scene: `python -m tayf synth` (or the button on the home page). Synthetic AM (120.700 MHz, 1 kHz, 60 %): `python -m tayf synth --scene am` (or "Make synthetic AM").
 - Raw HackRF file: `python -m tayf import-raw capture.bin --fc 98e6 --fs 2e6 --antenna whip-5dbi --amp 0 --lna 16 --vga 20`
 - ML dataset: `python -m tayf ml-synth --per-class 2000 --seed 0` (→ `data/ml/synthetic_v1`), then `python -m tayf ml-features` (→ `features.csv` in the same folder, ~1 min on all cores).
+- Real data: `python -m tayf ml-check <rec>.sigmf-meta --f <Hz> --bw <Hz>` → `python -m tayf ml-label <rec>.sigmf-meta --label <CLASS> --session S<yyyymmdd>-<place> --f … --bw … [--twin <off>.sigmf-meta]` → `python -m tayf ml-real-build --out data/ml/real_v1` (then notebook 06). Session checklist: `docs/pilot_session_1.md`.
 - Tests: `pytest`.
 - Layout: `tayf/core` (data model, SigMF), `sources`, `dsp`, `session`, `store` (SQLite), `api` (FastAPI); `web/` (plain HTML/JS dashboard); `notebooks/`.
 
@@ -158,4 +159,39 @@ No AM medium-wave coverage, so the AM class is tested on airband. A 50 Ω SMA te
   - **Conclusion:** the forest partly learned the generator's burstiness habits. **Keep the model without airtime**: `tayf.ml.train.CLASSIFIER_FEATURES` (22 features). Airtime stays an Inspector measurement and a family hint.
   - **`docs/phase4_real_data_plan.md`:** antennas per band; places (quiet lab vs normal, source-on/off twins); Tayf settings per source; ESP32-C5 tests: Wi-Fi OFDM 2.4/5 GHz, DSSS 802.11b and 802.15.4 OQPSK as held-out classes, BLE GFSK on ch 37; FM, airband AM, key fob OOK, walkie-talkies by type with regulation notes (Lebanon PMR446 status not confirmed: receive only until checked with TRA), noise (50 Ω, empty band, source-off); sessions and leave-one-session-out; SigMF annotation with `tayf:` evidence fields; quality checklist; step-7 validation order.
   - **ESP32-C5 firmware** (`firmware/esp32c5/wifi_tx`: fixed-channel vendor action frames at 6 Mb/s OFDM or 1 Mb/s DSSS; `ble_adv`: NimBLE advertising on one channel): **not compiled yet** (ESP-IDF not installed); first-run checks in the plan.
+- 2026-11-12: **Phase 4 step 6 prepared: real-data workflow + pilot on existing captures** (no new recordings, nothing retrained, no UI change).
+  - **22-feature model is the default:** `train_rf` / `evaluate` use `CLASSIFIER_FEATURES` (no airtime; user-approved); notebook 05's section 6 keeps the documented 23-feature baseline explicitly.
+  - **Firmware checked against the ESP-IDF headers** (release/v5.5 and master):
+    - minimum ESP-IDF **v5.5.2** (first official ESP32-C5 support);
+    - `esp_wifi_config_80211_tx` before start, `set_max_tx_power` after;
+    - `wifi_tx_rate_config_t` {phymode, rate, ersu, dcm}; 11A/11B/11G, 6M/1M_L and band-mode names exist;
+    - NimBLE `channel_map` exists; `BLE_GAP_ADV_ITVL_MS` unverified → explicit 0.625 ms units;
+    - `nimble_port_init` checked as an integer;
+    - the `ieee802154_cli` example lists the C5 (`channel -s`, `tx -l`).
+
+    **Still never compiled or run on the board.**
+  - **`tayf/ml/real.py`:**
+    - `check` measures a span: clipping, ADC level, the Inspector at f/bw, whether the snippet channel contains the LO (DC spike), and the possible oversampling;
+    - `annotate` writes a SigMF annotation: `core:label` + `tayf:session` (format `S<yyyymmdd>-<place>`), condition (source on/off, empty band, 50 ohm load), source, config, twin, distance, evidence, twin evidence, label_verified, and a quality verdict good/check with reasons; it also appends a row to `data/real/labels.csv`;
+    - `build_dataset` cuts labelled spans into examples in the synthetic dataset's format (group = session, ≤ 50 per span, channel 4× OBW, reads longer spans for narrow signals, `in_spec` flag);
+    - CLI `ml-check`, `ml-label`, `ml-real-build`.
+  - **Snippet cutting finding:** the Inspector channelizer's edge taper made the features read every real snippet as ~50 dB SNR (nearly everything misclassified) → `flat_channel` (FFT cut, flat floor to the edges, like the synthetic examples).
+  - **Two automatic refusals:**
+    - a channel containing the LO (an fm2.bin "noise" span 50 kHz from the LO looked like a carrier);
+    - < 3× oversampling (Wi-Fi ~16 MHz at 20 MS/s gives ~1.1–1.3×: **real Wi-Fi does not fit the example spec on a HackRF**; decide in step 7: a synthetic variant at that ratio or a different cut). BLE (~1 MHz) fits.
+  - **Pilot** (`data/ml/real_pilot`, existing captures): 374 snippets, sessions S20261027/28-home (FM), S20261110-home (router Wi-Fi, unverified), S20261112-home (key fob obs #51).
+
+    | Snippets | Accuracy | With Unknown < 0.6 |
+    |---|---|---|
+    | trusted (224) | 59 % | 48 % right, 48 % Unknown, **4 % wrong** |
+
+    Per recording:
+    - fob OOK 100 %;
+    - FM 98.5 MHz at 29 dB 96 %, at 12 dB 80 %; FM 99.9 MHz at 9 dB 36 %;
+    - empty band of 28 Oct 82 % Noise;
+    - "empty" FM-band gaps of 27 Oct 28 % (far stations and skirts remain: use the 50 Ω load and quiet bands for Noise);
+    - router Wi-Fi 2 % (out of spec).
+  - **Notebook 06** (labels and quality table, real vs synthetic views, feature gap table, unchanged-model results per recording, confidence, accuracy vs SNR) runs clean.
+  - **`docs/pilot_session_1.md`:** E1 50 Ω noise (4 bands), E2 FM (10 MS/s, skip stations within 0.5 MHz of the LO), E3 key fob with a no-press twin, E4 ESP32 BLE (Tayf 2396 MHz at 20 MS/s so the LO stays out of the BLE channel), E5 ESP32 Wi-Fi (Inspector only); label commands and expected values for each.
+  - 111 tests pass.
 
