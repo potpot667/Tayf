@@ -20,6 +20,11 @@ def main() -> None:
     g.add_argument("--out", help="Base path (default: data/recordings/synthetic_<scene>)")
     g.add_argument("--datatype", default="ci8", choices=["ci8", "ci16_le", "cf32_le"])
 
+    d = sub.add_parser("ml-synth", help="Generate the synthetic modulation dataset (Phase 4)")
+    d.add_argument("--out", default="data/ml/synthetic_v1")
+    d.add_argument("--per-class", type=int, default=2000)
+    d.add_argument("--seed", type=int, default=0)
+
     r = sub.add_parser("import-raw", help="Add SigMF metadata to a raw I/Q file (e.g. hackrf_transfer)")
     r.add_argument("path")
     r.add_argument("--fc", type=float, required=True, help="Center frequency in Hz")
@@ -44,6 +49,9 @@ def main() -> None:
             print(write_am(Path(a.out or "data/recordings/synthetic_am"), datatype=a.datatype))
         else:
             print(write_scene(Path(a.out or "data/recordings/synthetic_scene"), datatype=a.datatype))
+    elif a.cmd == "ml-synth":
+        from .ml.dataset import generate_synthetic
+        print(generate_synthetic(a.out, a.per_class, a.seed))
     elif a.cmd == "import-raw":
         from .core.models import ReceiverSettings
         from .core.sigmf_io import import_raw
