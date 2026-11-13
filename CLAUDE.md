@@ -194,4 +194,9 @@ No AM medium-wave coverage, so the AM class is tested on airband. A 50 Ω SMA te
   - **Notebook 06** (labels and quality table, real vs synthetic views, feature gap table, unchanged-model results per recording, confidence, accuracy vs SNR) runs clean.
   - **`docs/pilot_session_1.md`:** E1 50 Ω noise (4 bands), E2 FM (10 MS/s, skip stations within 0.5 MHz of the LO), E3 key fob with a no-press twin, E4 ESP32 BLE (Tayf 2396 MHz at 20 MS/s so the LO stays out of the BLE channel), E5 ESP32 Wi-Fi (Inspector only); label commands and expected values for each.
   - 111 tests pass.
-
+- 2026-11-13: **Phase 4 model benchmark** (synthetic only, 22 features, group split; tuned train → val on macro F1; **test split never loaded**, `benchmark.split` refuses it). `tayf/ml/benchmark.py`: `Encoded` wrapper (class names in/out, optional scaling), 7 candidates with small grids (RF, Extra Trees, XGBoost 3.2.0 newly installed in the env, HistGradientBoosting, SVM-RBF, MLP, logistic regression), metrics (accuracy, macro F1, ECE, Brier, log loss, answered/wrong at the Unknown threshold), open set (refit without GMSK/16QAM/NBFM → AUROC + rejection), counterfactual burstiness, single-example speed (one thread). **Notebook 07** (≈ 10 min).
+  - **Results (val):** the four tree/boosting models are tied (macro F1 0.830–0.836, ≥ 10 dB 96.7–97.0 %); SVM 0.826, MLP 0.814, logistic 0.751.
+  - **XGBoost:** best calibrated (ECE 0.025 vs RF 0.057; log loss 0.53 vs 0.66), 9 ms per example.
+  - **RF:** most robust (forced bursty 94.1 %), best at rejecting never-seen classes (33 % at the 90 %-known threshold), fewest wrong answers at 0.6 (1.6 % vs 4.7 %), 43 ms per example.
+  - **Open set (every model):** never-seen classes get their sibling's name (GMSK → GFSK, 16QAM → QPSK, NBFM → GFSK/WBFM); AUROC 0.80–0.81 at all SNRs, 0.91–0.94 at ≥ 10 dB: confidence alone is a weak Unknown guard against close relatives.
+  - **Recommended for the real HackRF test:** XGBoost and Random Forest (each with its own Unknown threshold). Nothing integrated, nothing retrained on real data. 121 tests pass.
