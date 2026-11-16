@@ -98,7 +98,7 @@ No AM medium-wave coverage, so the AM class is tested on airband. A 50 Ω SMA te
 ## 8. How to run
 
 - Env: `conda activate tayf` (a clone of `spectraiq`, plus fastapi, uvicorn, scikit-learn, plotly, sigmf, pytest). The package is installed editable (`pip install -e .`).
-- Dashboard: `python -m tayf serve`, then open http://127.0.0.1:8000. Data (database + recordings) lives in `data/` (git-ignored).
+- Dashboard: `python -m tayf serve`, then open http://127.0.0.1:8000. Data (database + recordings) lives in the project's `data/` (git-ignored) **from any folder the command is started in** (`tayf/paths.py`; override with the `TAYF_DATA` environment variable); `serve` prints the folder at start.
 - Synthetic test scene: `python -m tayf synth` (or the button on the home page). Synthetic AM (120.700 MHz, 1 kHz, 60 %): `python -m tayf synth --scene am` (or "Make synthetic AM").
 - Raw HackRF file: `python -m tayf import-raw capture.bin --fc 98e6 --fs 2e6 --antenna whip-5dbi --amp 0 --lna 16 --vga 20`
 - ML dataset: `python -m tayf ml-synth --per-class 2000 --seed 0` (→ `data/ml/synthetic_v1`), then `python -m tayf ml-features` (→ `features.csv` in the same folder, ~1 min on all cores).
@@ -200,3 +200,16 @@ No AM medium-wave coverage, so the AM class is tested on airband. A 50 Ω SMA te
   - **RF:** most robust (forced bursty 94.1 %), best at rejecting never-seen classes (33 % at the 90 %-known threshold), fewest wrong answers at 0.6 (1.6 % vs 4.7 %), 43 ms per example.
   - **Open set (every model):** never-seen classes get their sibling's name (GMSK → GFSK, 16QAM → QPSK, NBFM → GFSK/WBFM); AUROC 0.80–0.81 at all SNRs, 0.91–0.94 at ≥ 10 dB: confidence alone is a weak Unknown guard against close relatives.
   - **Recommended for the real HackRF test:** XGBoost and Random Forest (each with its own Unknown threshold). Nothing integrated, nothing retrained on real data. 121 tests pass.
+- 2026-11-16: **First real recording session started** (`S20261116-home`, whip by the window):
+  - **Recorded:** FM 98.0 MHz and 101.0 MHz at 10 MS/s; detector SNRs 35–56 dB.
+  - **Example, 100.5 MHz:** Inspector SNR 43.7 dB, OBW 125 kHz, carrier 2.8 %, ADC −13.5 dBFS, no clipping.
+  - **Strong stations need `--bw 300000`:** their −26 dB skirts (~270 kHz) reach the edge of a 200 kHz analysis window.
+  - **Bug found and fixed:** every data path was relative to the current folder, so `python -m tayf serve` started from `C:\Users\USER` wrote to a second `C:\Users\USER\data` (new empty database, **no receiver profile**, recordings in the wrong place).
+    - Fix: `tayf/paths.py` (`DATA_DIR` = project `data/`, or `$TAYF_DATA`) is now the default for serve, recordings, observations, the receiver profile, ML datasets and real labels.
+    - Test: `tests/test_paths.py`.
+  - **Cleanup (user-approved, to the Recycle Bin):**
+    - observations #1–#50, their database rows, and the 21 profiles left empty; only #51 (key fob) remains (database backup `data/tayf_backup_20261116.db`);
+    - the Simulated-HackRF recording `live_20261028_003442`;
+    - the pilot dataset `data/ml/real_pilot` and the pilot labels (annotations + labels.csv).
+  - **Not removed yet:** the stray `C:\Users\USER\data` (3 recordings + empty database) was locked by the running server; remove it after stopping Tayf. Re-record the session afterwards.
+  - 123 tests pass.
