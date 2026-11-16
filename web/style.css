@@ -455,3 +455,4 @@ input.num.tiny { width: 52px; padding: 1px 4px; }
 .sess-row.nosig .f { color: var(--muted); }
 .hist-preview { color: var(--muted); font-weight: 400; font-size: 11px; }
 .mode-pill.sim { color: #c4a7ff; background: rgba(167, 139, 250, 0.12); border-color: rgba(167, 139, 250, 0.6); }
+.arm-count { margin-top: 4px; padding: 4px 6px; border-radius: 6px; background: rgba(255, 138, 92, 0.12); }

@@ -52,7 +52,10 @@ def window_len(fs: float, bw_hz: float) -> int:
 
 
 class BurstTrigger:
-    def __init__(self, fs: float, cfg: TriggerConfig):
+    def __init__(self, fs: float, cfg: TriggerConfig, prior: "BurstTrigger | None" = None):
+        """prior: the trigger that just captured a burst ("keep waiting"): its noise history is
+        taken over, so the new one is armed at once instead of learning the noise again (a
+        burst during that learning time would be missed)."""
         if cfg.threshold_db < 3:
             raise ValueError("The threshold must be at least 3 dB over the noise")
         self.fs, self.cfg = fs, cfg
@@ -82,6 +85,12 @@ class BurstTrigger:
         self._need_quiet = max(1, int(np.ceil(QUIET_S / self.win_s)))
         self.busy = False                                      # already on when armed: waiting for a pause
         self._last_active: int | None = None
+        self._act_start: int | None = None                     # first active window after >= QUIET_S of quiet
+        if prior is not None and prior.ref is not None and prior.W == self.W:
+            self._hist.extend(prior._hist)
+            self.ref = prior.ref
+            self.state = "armed"
+            self._quiet = self._need_quiet                     # the capture ended with post_s of quiet
 
     def feed(self, x: np.ndarray, start: int) -> str:
         """Process samples x whose first sample has stream index `start` (contiguous with the
@@ -130,13 +139,17 @@ class BurstTrigger:
             if self.level_db >= c.threshold_db:
                 if self._run == 0:
                     self._pre_quiet = self._quiet
+                if self._quiet >= self._need_quiet:
+                    # activity after real quiet: a burst may start here, even if its first pulse
+                    # is a single window (short OOK pulses are "spikes" until the run confirms)
+                    self._act_start = idx
                 self._run += 1
                 self._quiet = 0
-                if self._run >= CONFIRM and self._pre_quiet < self._need_quiet:
+                if self._run >= CONFIRM and self._act_start is None:
                     self.busy = True                               # mid-transmission: not a start
                 elif self._run >= CONFIRM:
                     self.state = "capturing"
-                    self.trigger_index = idx - (CONFIRM - 1) * self.W
+                    self.trigger_index = self._act_start
                     self.start_index = max(0, self.trigger_index - int(c.pre_s * self.fs))
                     self._last_active = idx
                     self.peak_db = self.level_db
@@ -148,6 +161,7 @@ class BurstTrigger:
                     self._quiet += 1
                     if self._quiet >= self._need_quiet:
                         self.busy = False
+                        self._act_start = None                     # a lone spike, then quiet again: forget it
                 else:
                     self._quiet = 0
             return

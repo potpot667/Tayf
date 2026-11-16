@@ -1362,15 +1362,18 @@ $("insp-close").onclick = () => closeInspModal();
 
 // ---------- Arm capture: wait for a burst, capture it whole, inspect it ----------
 let armTimer = null;
+let armSeen = 0;                       // keep waiting: captures already listed
 $("arm-go").onclick = async () => {
   const t = inspTarget();
   if (!t) { $("arm-status").innerHTML = '<span class="warn">Set a frequency first (type it, Pick, or Alt+click the spectrum).</span>'; return; }
   const num = (id) => parseFloat($(id).value);
   try {
     await api("/api/session/arm", { method: "POST", body: { ...t, threshold_db: num("arm-thr"), pre_ms: num("arm-pre"),
-      post_ms: num("arm-post"), max_s: num("arm-max"), timeout_s: num("arm-timeout") } });
+      post_ms: num("arm-post"), max_s: num("arm-max"), timeout_s: num("arm-timeout"), repeat: $("arm-repeat").checked } });
   } catch (e) { $("arm-status").innerHTML = `<span class="warn">${esc(e.message)}</span>`; return; }
   $("arm-go").classList.add("active"); $("arm-go").disabled = true; $("arm-cancel").classList.remove("hidden");
+  $("arm-cancel").textContent = $("arm-repeat").checked ? "Stop waiting" : "Cancel waiting";
+  armSeen = 0;
   pollArm();
 };
 $("arm-cancel").onclick = async () => { try { await api("/api/session/arm", { method: "DELETE" }); } catch (e) { /* session gone */ } };
@@ -1381,9 +1384,14 @@ async function pollArm() {
   S.armed = ["learning", "armed", "capturing", "measuring"].includes(st.state) ? st : null;
   showArm(st);
   scheduleDraw();
-  if (S.armed) { armTimer = setTimeout(pollArm, 250); return; }
+  if (st.repeat && (st.captures || []).length !== armSeen) {      // a new capture was measured: list it
+    armSeen = st.captures.length;
+    loadSessionList();
+  }
+  const working = S.armed || (st.repeat && st.measuring_n > 0);    // stopped, but the last ones are still measuring
+  if (working) { armTimer = setTimeout(pollArm, 250); return; }
   $("arm-go").classList.remove("active"); $("arm-go").disabled = false; $("arm-cancel").classList.add("hidden");
-  if (st.state === "done" && st.result) showInspection(st.result);
+  if (st.state === "done" && st.result && !st.repeat) showInspection(st.result);
 }
 function showArm(st) {
   const el = $("arm-status");
@@ -1403,11 +1411,19 @@ function showArm(st) {
     measuring: "Captured: measuring…",
     done: "Captured and inspected (below).",
     timeout: st.error || `Nothing at ${where} within ${st.timeout_s} s.`,
-    cancelled: "Cancelled.",
+    finished: "Searched to the end of the recording.",
+    cancelled: st.repeat ? "Stopped." : "Cancelled.",
     error: st.error || "Error.",
     idle: "",
   }[st.state] ?? st.state;
-  el.innerHTML = `<b class="${["timeout", "error"].includes(st.state) ? "warn" : ""}">${esc(text)}</b> ${lvl} <span class="muted">${esc(more)}</span>`;
+  let rep = "";
+  if (st.repeat) {
+    const caps = st.captures || [], found = caps.filter((c) => c.signal_found).length;
+    rep = `<div class="arm-count"><b>${st.captured} captured</b>${st.measuring_n ? ` · ${st.measuring_n} measuring` : ""}` +
+      `${caps.length ? ` · ${found} with a signal` : ""}${st.skipped_s ? ` · ${st.skipped_s} s skipped (PC busy)` : ""}` +
+      `<span class="muted"> · in "This session" below; save the ones you want</span></div>`;
+  }
+  el.innerHTML = `<b class="${["timeout", "error"].includes(st.state) ? "warn" : ""}">${esc(text)}</b> ${lvl} <span class="muted">${esc(st.repeat ? "" : more)}</span>${rep}`;
 }
 
 // History panel: earlier observations of the same signal (matched by frequency and width)

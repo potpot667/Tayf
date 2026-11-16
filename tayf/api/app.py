@@ -98,6 +98,7 @@ class ArmIn(BaseModel):
     post_ms: float = 200.0              # quiet time that ends the burst (also kept)
     max_s: float = 3.0                  # longest capture
     timeout_s: float = 30.0             # give up after this long without a trigger (live)
+    repeat: bool = False                # keep waiting: re-arm after each capture (until stopped)
 
 
 class RecordIn(BaseModel):

@@ -191,3 +191,49 @@ def test_arm_live_on_the_simulated_key_fob(tmp_path):
         assert m.arm_status()["state"] == "timeout"
     finally:
         m.close()
+
+
+def test_keep_waiting_captures_every_burst_live(tmp_path):
+    """repeat=True re-arms after each capture: the simulated fob (0.15 s every 1 s) is caught
+    again and again, each capture goes to the session list, nothing is saved."""
+    from tayf.session.manager import SessionManager
+    from tayf.store.db import Store
+    m = SessionManager(Store(tmp_path / "t.db"), tmp_path / "rec")
+    try:
+        m.open_live("sim", center_hz=433.92e6, sample_rate_hz=2e6, lna_db=24, vga_db=30)
+        m.arm(433.92e6, 20e3, threshold_db=10, pre_ms=20, post_ms=100, max_s=1, timeout_s=1, repeat=True)
+        time.sleep(4.5)                                                      # longer than timeout_s: no timeout
+        st = m.arm_status()
+        assert st["repeat"] and st["state"] in ("learning", "armed", "capturing"), st
+        m.disarm()
+        for _ in range(100):                                                 # let pending measurements finish
+            st = m.arm_status()
+            if st["measuring_n"] == 0:
+                break
+            time.sleep(0.1)
+        caps = [c for c in st["captures"] if c.get("signal_found")]
+        assert len(caps) >= 3, st["captures"]
+        assert all(c["length_ms"] == pytest.approx(20 + 150 + 100, abs=15) for c in caps)
+        assert {c["key"] for c in caps} <= {i["key"] for i in m.inspections()}   # in the session list
+        assert all(not i.get("saved") for i in m.inspections())
+    finally:
+        m.close()
+
+
+def test_keep_waiting_on_a_recording_finds_each_burst_then_finishes(tmp_path):
+    from fastapi.testclient import TestClient
+    from tayf.api.app import create_app
+    with TestClient(create_app(tmp_path / "data")) as c:
+        rid = c.post("/api/recordings/synthetic").json()["id"]               # OOK at 100.65 MHz: 0.2 s every 1 s
+        c.post("/api/session", json={"recording_id": rid})
+        c.post("/api/session/arm", json={"f_hz": 100.65e6, "bw_hz": 10e3, "post_ms": 100, "repeat": True})
+        for _ in range(300):
+            st = c.get("/api/session/arm").json()
+            if st["state"] in ("finished", "error", "timeout") and st["measuring_n"] == 0:
+                break
+            time.sleep(0.1)
+        assert st["state"] == "finished", st
+        found = [x for x in st["captures"] if x.get("signal_found")]
+        at = sorted(c.get(f"/api/session/inspections/{x['key']}").json()["trigger"]["at_s"] for x in found)
+        assert at == pytest.approx([1.0, 2.0, 3.0, 4.0], abs=0.01)          # every burst after the noise-learning one
+        c.delete("/api/session")

@@ -293,6 +293,7 @@
             <button id="arm-go" class="action" data-tip="Wait for a burst at this frequency, capture it whole (with pre and post time) and inspect it. Live: from now on; recordings: the next burst after the play position.">&#9201; Wait for burst</button>
             <button id="btn-tune-sel" class="action live-only" data-tip="Tune the radio to the selected frequency.">&#8982; Tune here</button>
           </div>
+          <label class="chk" data-tip="Keep waiting: after each burst is captured, wait for the next one at once (until you press Stop). Each capture goes to the 'This session' list below without opening the inspection window; save the ones you want there. Good for repeated key-fob presses."><input type="checkbox" id="arm-repeat"> Keep waiting (capture every burst)</label>
           <div id="insp-progress" class="progress hidden"><div class="bar"><i></i></div><span class="ptext small"></span></div>
           <button id="btn-last-insp" class="wide-btn hidden" data-tip="Open the last inspection window again.">&#128202; Show last inspection</button>
           <button id="arm-cancel" class="wide-btn hidden">Cancel waiting</button>

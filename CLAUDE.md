@@ -213,3 +213,15 @@ No AM medium-wave coverage, so the AM class is tested on airband. A 50 Ω SMA te
     - the pilot dataset `data/ml/real_pilot` and the pilot labels (annotations + labels.csv).
   - **Not removed yet:** the stray `C:\Users\USER\data` (3 recordings + empty database) was locked by the running server; remove it after stopping Tayf. Re-record the session afterwards.
   - 123 tests pass.
+- 2026-11-16: **Keep waiting (Wait for burst, repeat mode) + trigger start fix** (user request after only 1 of 10 key-fob presses was captured).
+  - **Cause:** Wait for burst was one-shot by design: after a capture it measured, opened the inspection window, and stopped. Later presses happened with nothing armed. The 11 s 315.4 MHz recording `live_20261116_213821_315400kHz` holds no press at all: only the DC spike and the HackRF's 320 MHz clock harmonic (8 × 40 MHz). It is usable as a no-press twin / noise.
+  - **Repeat mode:** `arm(repeat=True)` / `ArmIn.repeat`; dashboard checkbox "Keep waiting (capture every burst)".
+    - After each capture the trigger re-arms at once, **taking over the previous trigger's noise reference** (no 0.2 s re-learning: `BurstTrigger(prior=…)`).
+    - The capture is measured in a background thread (one at a time) and listed in "This session" (nothing saved, no window); the counter shows captured / measuring / with a signal.
+    - Live: no timeout; it resumes from the stream position; if it falls behind while idle it skips ahead (`skipped_s`) instead of failing. Recordings: it searches on from each capture's end until "finished".
+  - **Trigger flaw fixed:** a burst whose first pulses are single-window "spikes" (short OOK pulses, e.g. 0.5 ms bits) reset the quiet counter, so the confirmed run looked mid-transmission ("busy") and the burst was skipped. The synthetic scene's 1 s bursts were caught only every 3 s. Now the trigger remembers the first activity after ≥ 10 ms of quiet and uses it as the burst start; a lone spike followed by quiet is forgotten.
+  - **Checks:**
+    - synthetic recording: bursts at exactly 1.000 / 2.004 / 3.000 / 4.000 s (all after the learning second);
+    - real key-fob observations #51 / #52 replayed: trigger at 49.8 / 50.2 ms (press starts ≈ 50 ms);
+    - browser (sim live, separate test server): 3 captured in 6 s without a window, Stop button; the sim's own timing is irregular (it cannot keep real time on this PC).
+  - Tests: 2 new; 125 pass.

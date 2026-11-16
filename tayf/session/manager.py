@@ -421,10 +421,15 @@ class SessionManager:
 
     # --- triggered capture (Arm capture) -------------------------------------
     def arm(self, f_hz: float, bw_hz: float = 20e3, threshold_db: float = 10.0, pre_ms: float = 50.0,
-            post_ms: float = 200.0, max_s: float = 3.0, timeout_s: float = 30.0) -> dict:
+            post_ms: float = 200.0, max_s: float = 3.0, timeout_s: float = 30.0, repeat: bool = False) -> dict:
         """Wait for a burst at f_hz (live: from now on; recordings: searching forward from
         the play position), capture it with pre/post time and inspect it. Runs in the
-        background; arm_status() reports progress and the result."""
+        background; arm_status() reports progress and the result.
+
+        repeat=True ("keep waiting"): after each capture the trigger re-arms at once and the
+        capture is measured in the background, so the next burst is not missed; every capture
+        goes to this session's inspection list (nothing is saved). No timeout: it runs until
+        disarm(), a retune / gain or rate change, or (recordings) the end of the file."""
         if not (0 <= pre_ms <= 1000 and 0 <= post_ms <= 5000 and 0.01 <= max_s <= 10 and 1 <= timeout_s <= 600):
             raise ValueError("pre 0-1000 ms, post 0-5000 ms, max 0.01-10 s, timeout 1-600 s")
         with self._lock:
@@ -443,7 +448,8 @@ class SessionManager:
             trig = BurstTrigger(fs, cfg)
             job = {"f_hz": f_hz, "bw_hz": bw_hz, "cancel": threading.Event(), "trigger": trig, "result": None,
                    "error": None, "started": time.monotonic(), "timeout_s": timeout_s, "mode": a.mode,
-                   "status": {"state": "learning"}}
+                   "status": {"state": "learning"}, "repeat": repeat, "captures": [], "pending": 0,
+                   "skipped_s": 0.0, "mlock": threading.Lock()}
             self.arm_job = job
         target = self._arm_live if a.mode == "live" else self._arm_recording
         threading.Thread(target=self._arm_run, args=(a, job, target), name="arm-capture", daemon=True).start()
@@ -451,21 +457,46 @@ class SessionManager:
 
     def _arm_run(self, a: ActiveSession, job: dict, target) -> None:
         try:
-            block = target(a, job)
-            if block is None:
-                return
-            job["status"] = {**job["trigger"].status(), "state": "measuring"}
-            t = job["trigger"]
-            extra = {"trigger": {"threshold_db": t.cfg.threshold_db, "peak_db": round(t.peak_db, 1),
-                                 "pre_ms": round(1e3 * (t.trigger_index - t.start_index) / t.fs, 1),
-                                 "length_ms": round(1e3 * (t.end_index - t.start_index) / t.fs, 1),
-                                 "ignored": t.ignored, "waited_s": round(job.get("waited_s", 0), 2),
-                                 "at_s": job.get("at_s")}}
-            job["result"] = self._measure(a, block, job["f_hz"], job["bw_hz"], a.source.settings, extra=extra)
-            job["status"] = {**t.status(), "state": "done"}
+            while True:
+                block = target(a, job)
+                if block is None:
+                    return
+                t = job["trigger"]
+                extra = {"trigger": {"threshold_db": t.cfg.threshold_db, "peak_db": round(t.peak_db, 1),
+                                     "pre_ms": round(1e3 * (t.trigger_index - t.start_index) / t.fs, 1),
+                                     "length_ms": round(1e3 * (t.end_index - t.start_index) / t.fs, 1),
+                                     "ignored": t.ignored, "waited_s": round(job.get("waited_s", 0), 2),
+                                     "at_s": job.get("at_s")}}
+                settings = a.source.settings
+                if not job["repeat"]:
+                    job["status"] = {**t.status(), "state": "measuring"}
+                    job["result"] = self._measure(a, block, job["f_hz"], job["bw_hz"], settings, extra=extra)
+                    job["status"] = {**t.status(), "state": "done"}
+                    return
+                # keep waiting: measure this one in the background, re-arm at once
+                job["pending"] += 1
+                threading.Thread(target=self._arm_measure_one, args=(a, job, block, settings, extra),
+                                 name="arm-measure", daemon=True).start()
+                job["trigger"] = BurstTrigger(t.fs, t.cfg, prior=t)
+                job["started"] = time.monotonic()
+                job["status"] = job["trigger"].status()
         except Exception as e:                                       # reported to the dashboard
             job["error"] = str(e)
             job["status"] = {**job["trigger"].status(), "state": "error"}
+
+    def _arm_measure_one(self, a: ActiveSession, job: dict, block: IQBlock, settings, extra: dict) -> None:
+        """Keep-waiting mode: inspect one capture (one at a time) and list it."""
+        with job["mlock"]:
+            try:
+                r = self._measure(a, block, job["f_hz"], job["bw_hz"], settings, extra=extra)
+                job["captures"].append({"key": r["series_key"], "time": r["time"], "signal_found": r["signal_found"],
+                                        "f_center_hz": r["f_center_hz"], "snr_db": r["snr_db"],
+                                        "length_ms": extra["trigger"]["length_ms"], "peak_db": extra["trigger"]["peak_db"]})
+                job["result"] = r                                    # the latest one
+            except Exception as e:
+                job["captures"].append({"error": str(e), "length_ms": extra["trigger"]["length_ms"]})
+            finally:
+                job["pending"] -= 1
 
     def _arm_live(self, a: ActiveSession, job: dict) -> IQBlock | None:
         """Follow the radio's stream (like LiveSource.capture), feed the trigger, keep raw
@@ -475,12 +506,14 @@ class SessionManager:
         fs = src.sample_rate_hz
         keep = int(trig.cfg.pre_s * fs) + 2 * trig.W
         chunks: list[tuple[int, np.ndarray]] = []                      # (stream index, raw int8)
-        pos = valid = None
+        st = job.setdefault("live", {})                                 # resumes where the last capture stopped
+        pos, valid = st.get("pos"), st.get("valid")
+        pos0, lo, t_start = st.get("pos0"), st.get("lo"), st.get("t_start")
         while True:
             if job["cancel"].is_set():
                 job["status"] = {**trig.status(), "state": "cancelled"}
                 return None
-            if trig.state in ("learning", "armed") and time.monotonic() - job["started"] > job["timeout_s"]:
+            if not job["repeat"] and trig.state in ("learning", "armed") and time.monotonic() - job["started"] > job["timeout_s"]:
                 job["status"] = {**trig.status(), "state": "timeout"}
                 return None
             time.sleep(0.02)
@@ -494,7 +527,11 @@ class SessionManager:
                     continue
                 end = src._total
                 if end - pos > src._size:
-                    raise RuntimeError("The capture fell behind the radio (PC too busy)")
+                    if not (job["repeat"] and trig.state in ("learning", "armed")):
+                        raise RuntimeError("The capture fell behind the radio (PC too busy)")
+                    job["skipped_s"] += (end - pos) / fs                # keep waiting: skip ahead, nothing was on
+                    pos, chunks = end, []
+                    continue
                 raw = src._copy(pos, end) if end > pos else None
             if raw is None:
                 continue
@@ -508,6 +545,7 @@ class SessionManager:
                 while len(chunks) > 1 and chunks[1][0] <= pos - keep:
                     chunks.pop(0)
         job["waited_s"] = time.monotonic() - job["started"]
+        job["live"] = {"pos": pos, "valid": valid, "pos0": pos0, "lo": lo, "t_start": t_start}
         first = chunks[0][0]
         raw = np.concatenate([c for _, c in chunks])
         a0 = max(trig.start_index, first)
@@ -520,7 +558,7 @@ class SessionManager:
         src = a.source
         trig: BurstTrigger = job["trigger"]
         fs = src.settings.sample_rate_hz
-        start = int(src.position_s * fs)
+        start = job.get("rec_pos", int(src.position_s * fs))
         total = int(src.duration_s * fs)
         step = int(0.1 * fs)
         pos = start
@@ -540,11 +578,15 @@ class SessionManager:
         if trig.state != "done":
             if trig.state == "capturing":                              # burst runs to the end of the file
                 trig.end_index, trig.state = total, "done"
+            elif job["repeat"] and (job["captures"] or job["pending"]):
+                job["status"] = {**trig.status(), "state": "finished", "searched_s": round((total - start) / fs, 2)}
+                return None
             else:
                 job["status"] = {**trig.status(), "state": "timeout", "searched_s": round((total - start) / fs, 2)}
                 job["error"] = "No burst until the end of the recording"
                 return None
         job["at_s"] = round(trig.trigger_index / fs, 4)
+        job["rec_pos"] = trig.end_index
         return src.recording.read(trig.start_index, trig.end_index - trig.start_index)
 
     def arm_status(self) -> dict:
@@ -556,7 +598,11 @@ class SessionManager:
             status["state"] = "measuring"       # the trigger is done, the measurement is not yet
         st = {**status, "f_hz": job["f_hz"], "bw_hz": job["bw_hz"], "mode": job["mode"],
               "elapsed_s": round(time.monotonic() - job["started"], 1), "timeout_s": job["timeout_s"],
-              "error": job["error"]}
+              "error": job["error"], "repeat": job["repeat"]}
+        if job["repeat"]:
+            st.update({"captured": len(job["captures"]) + job["pending"], "measuring_n": job["pending"],
+                       "captures": list(job["captures"]), "skipped_s": round(job["skipped_s"], 2)})
+            return st                                                # results are in the session list
         if job["result"] is not None:
             st["result"] = job["result"]
         return st
