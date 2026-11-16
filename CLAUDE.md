@@ -231,3 +231,18 @@ No AM medium-wave coverage, so the AM class is tested on airband. A 50 Ω SMA te
   - far (LNA 40/VGA 28, trigger 6 dB): #72 (probably a near check press, 30.5 dB) and #73–#75, SNR 21–22.5 dB.
 
   The fob's carrier moved up to 15 kHz (≈ 48 ppm) in the far presses (314.337–314.351 MHz vs 314.3516–314.3519 before): a cheap resonator pulled by hand, temperature or battery.
+- 2026-11-17: **Data reorganised into sessions** (user request: files and names were scrambled). `tayf/store/layout.py` (`Layout`) and `docs/data_layout.md`:
+  - **Folders:** `data/sessions/<dd-mm-yyyy-place[-note]>/{recordings,captures}/` + `session.json` + `labels.csv`; also `unsorted/`, `test-signals/`, `receiver/history/`, `backups/`, `tmp/`.
+  - **Names:** `<local yyyy-mm-dd_hh-mm-ss>_<f>MHz[_obsNNN]`. `meta_path_for` and the capture move now keep dotted names.
+  - **Metadata inside each file:** recordings carry `tayf:kind`, session, place, note and tuned frequency. Captures (`Layout.describe_capture`) also carry how they were made (inspect / wait for burst + trigger), gains, antenna and `tayf:measured`.
+  - **Labels:** in the file's annotations; the session comes from the folder (`--session` optional, a mismatch is refused); `labels.csv` is regenerated from the files after every label (only Tayf labels, not synthetic truth).
+  - **Dashboard:** 📁 Recording session chip (home and analysis bars): place + note → ID preview → Start; continue an earlier session; or none (→ unsorted). Recordings list shows the folder; the record message names the session.
+  - **API:** GET/POST/DELETE `/api/datasession`.
+  - **One-off migration:** `python -m tayf data-organize [--apply]` moved the 38 old files (10 recordings into 27-10 / 28-10 / 11-11 / 16-11 sessions, 3 synthetic into test-signals, 25 captures) and updated the database (backup in `data/backups/`); all paths verified, all files read back.
+  - **Labelled session 16-11-2026-home-whip-window, 34 labels, all "good":**
+    - WBFM: 95.3, 97.9, 99.9, 100.5 MHz from the 98 MHz recording; 97.9, 98.5, 99.9, 100.5 from the 101 MHz one;
+    - Noise: the 315.4 MHz no-press recording;
+    - OOK: captures #52–#75 at their own measured frequencies (0.5 m: #53–#61, 1 m: #62–#71, far/unknown: #72–#75, #52 unknown), twin = the no-press recording;
+    - plus #51 (12-11-2026-home-whip).
+
+    Not labelled: the old weak FM (27/28 Oct) and the router Wi-Fi (11 Nov, unverified). 132 tests pass.
