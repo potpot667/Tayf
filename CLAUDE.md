@@ -102,7 +102,7 @@ No AM medium-wave coverage, so the AM class is tested on airband. A 50 Ω SMA te
 - Synthetic test scene: `python -m tayf synth` (or the button on the home page). Synthetic AM (120.700 MHz, 1 kHz, 60 %): `python -m tayf synth --scene am` (or "Make synthetic AM").
 - Raw HackRF file: `python -m tayf import-raw capture.bin --fc 98e6 --fs 2e6 --antenna whip-5dbi --amp 0 --lna 16 --vga 20`
 - ML dataset: `python -m tayf ml-synth --per-class 2000 --seed 0` (→ `data/ml/synthetic_v1`), then `python -m tayf ml-features` (→ `features.csv` in the same folder, ~1 min on all cores).
-- Real data: `python -m tayf ml-check <rec>.sigmf-meta --f <Hz> --bw <Hz>` → `python -m tayf ml-label <rec>.sigmf-meta --label <CLASS> --session <dd-mm-yyyy-place-note> --f … --bw … [--twin <off>.sigmf-meta]` → `python -m tayf ml-real-build --out data/ml/real_v1` (then notebook 06). Session checklist: `docs/pilot_session_1.md`.
+- Real data: `python -m tayf ml-check <rec>.sigmf-meta --f <Hz> --bw <Hz>` → `python -m tayf ml-label <rec>.sigmf-meta --label <CLASS> --session <dd-mm-yyyy-place-note> --f … --bw … [--twin <off>.sigmf-meta]` → `python -m tayf ml-real-build --out data/ml/real_v1` (then notebook 06). Session checklist: `docs/pilot_session_1.md`. ESP32-C5 session guide: `docs/esp32c5_tutorial.md`. Data layout: `docs/data_layout.md`.
 - Tests: `pytest`.
 - Layout: `tayf/core` (data model, SigMF), `sources`, `dsp`, `session`, `store` (SQLite), `api` (FastAPI); `web/` (plain HTML/JS dashboard); `notebooks/`.
 
