@@ -233,7 +233,7 @@ Tayf recordings already are SigMF: raw ci8 data plus `.sigmf-meta` with frequenc
   "core:label": "OFDM",
   "tayf:family": "Wi-Fi OFDM",
   "tayf:source_device": "ESP32-C5 #1, firmware wifi_tx W1 (ch 6, 6 Mb/s, 1000 B every 5 ms)",
-  "tayf:session": "S2026-11-14-lab",
+  "tayf:session": "14-11-2026-lab-duck-desk",
   "tayf:condition": "source on",
   "tayf:twin": "live_20261114_101530_2437000kHz",
   "tayf:distance_m": 2.0,
@@ -249,7 +249,7 @@ One row per recording. Keep it as `data/real/sessions.csv`, or on paper and type
 
 ```
 session, recording, class, source, config, frequency_mhz, fs_msps, antenna, distance_m, lna, vga, condition(on/off), twin, notes
-S2026-11-14-lab, live_20261114_101530_2437000kHz, OFDM, ESP32 W1, ch6 6M 1000B/5ms, 2437, 20, rubber duck, 2.0, 24, 10, on, live_..._101610_..., router 2.4 off
+14-11-2026-lab-duck-desk, live_20261114_101530_2437000kHz, OFDM, ESP32 W1, ch6 6M 1000B/5ms, 2437, 20, rubber duck, 2.0, 24, 10, on, live_..._101610_..., router 2.4 off
 ```
 
 ### 6.3 Quality checks (a recording is used only if all pass)

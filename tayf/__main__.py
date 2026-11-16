@@ -38,7 +38,7 @@ def main() -> None:
 
     lb = sub.add_parser("ml-label", help="Label a span of a real recording (SigMF annotation + data/real/labels.csv)")
     lb.add_argument("recording"); lb.add_argument("--label", required=True)
-    lb.add_argument("--session", required=True, help="e.g. S20261114-lab")
+    lb.add_argument("--session", required=True, help="dd-mm-yyyy-place[-note], e.g. 16-11-2026-home-whip-window")
     lb.add_argument("--f", type=float, required=True); lb.add_argument("--bw", type=float, required=True)
     lb.add_argument("--condition", default="source on", help="source on | source off | empty band | 50 ohm load")
     lb.add_argument("--source", default=""); lb.add_argument("--config", default="")

@@ -102,7 +102,7 @@ No AM medium-wave coverage, so the AM class is tested on airband. A 50 Ω SMA te
 - Synthetic test scene: `python -m tayf synth` (or the button on the home page). Synthetic AM (120.700 MHz, 1 kHz, 60 %): `python -m tayf synth --scene am` (or "Make synthetic AM").
 - Raw HackRF file: `python -m tayf import-raw capture.bin --fc 98e6 --fs 2e6 --antenna whip-5dbi --amp 0 --lna 16 --vga 20`
 - ML dataset: `python -m tayf ml-synth --per-class 2000 --seed 0` (→ `data/ml/synthetic_v1`), then `python -m tayf ml-features` (→ `features.csv` in the same folder, ~1 min on all cores).
-- Real data: `python -m tayf ml-check <rec>.sigmf-meta --f <Hz> --bw <Hz>` → `python -m tayf ml-label <rec>.sigmf-meta --label <CLASS> --session S<yyyymmdd>-<place> --f … --bw … [--twin <off>.sigmf-meta]` → `python -m tayf ml-real-build --out data/ml/real_v1` (then notebook 06). Session checklist: `docs/pilot_session_1.md`.
+- Real data: `python -m tayf ml-check <rec>.sigmf-meta --f <Hz> --bw <Hz>` → `python -m tayf ml-label <rec>.sigmf-meta --label <CLASS> --session <dd-mm-yyyy-place-note> --f … --bw … [--twin <off>.sigmf-meta]` → `python -m tayf ml-real-build --out data/ml/real_v1` (then notebook 06). Session checklist: `docs/pilot_session_1.md`.
 - Tests: `pytest`.
 - Layout: `tayf/core` (data model, SigMF), `sources`, `dsp`, `session`, `store` (SQLite), `api` (FastAPI); `web/` (plain HTML/JS dashboard); `notebooks/`.
 
@@ -172,7 +172,7 @@ No AM medium-wave coverage, so the AM class is tested on airband. A 50 Ω SMA te
     **Still never compiled or run on the board.**
   - **`tayf/ml/real.py`:**
     - `check` measures a span: clipping, ADC level, the Inspector at f/bw, whether the snippet channel contains the LO (DC spike), and the possible oversampling;
-    - `annotate` writes a SigMF annotation: `core:label` + `tayf:session` (format `S<yyyymmdd>-<place>`), condition (source on/off, empty band, 50 ohm load), source, config, twin, distance, evidence, twin evidence, label_verified, and a quality verdict good/check with reasons; it also appends a row to `data/real/labels.csv`;
+    - `annotate` writes a SigMF annotation: `core:label` + `tayf:session` (format `dd-mm-yyyy-place-note` since 2026-11-17; was `S<yyyymmdd>-<place>`), condition (source on/off, empty band, 50 ohm load), source, config, twin, distance, evidence, twin evidence, label_verified, and a quality verdict good/check with reasons; it also appends a row to `data/real/labels.csv`;
     - `build_dataset` cuts labelled spans into examples in the synthetic dataset's format (group = session, ≤ 50 per span, channel 4× OBW, reads longer spans for narrow signals, `in_spec` flag);
     - CLI `ml-check`, `ml-label`, `ml-real-build`.
   - **Snippet cutting finding:** the Inspector channelizer's edge taper made the features read every real snippet as ~50 dB SNR (nearly everything misclassified) → `flat_channel` (FFT cut, flat floor to the edges, like the synthetic examples).
@@ -225,3 +225,9 @@ No AM medium-wave coverage, so the AM class is tested on airband. A 50 Ω SMA te
     - real key-fob observations #51 / #52 replayed: trigger at 49.8 / 50.2 ms (press starts ≈ 50 ms);
     - browser (sim live, separate test server): 3 captured in 6 s without a window, Stop button; the sim's own timing is irregular (it cannot keep real time on this PC).
   - Tests: 2 new; 125 pass.
+- 2026-11-17: **Session ID format changed** (user request) to `dd-mm-yyyy-place[-note]` (lowercase, words joined by `-`; the note says what is special about the setup, e.g. antenna and placement): `16-11-2026-home-whip-window`. `tayf.ml.real.parse_session` checks it (real date, place required, note optional). No labels existed in the old format. **Key-fob distances** (session 16-11-2026-home-whip-window, whip, 315.4 MHz, 10 MS/s, Keep waiting):
+  - 0.5 m (LNA 32/VGA 20): #53–#61, SNR 28–34 dB;
+  - 1 m: #62–#71, SNR 22.7–24.2 dB (trigger level 13–15 dB, close to the 10 dB threshold);
+  - far (LNA 40/VGA 28, trigger 6 dB): #72 (probably a near check press, 30.5 dB) and #73–#75, SNR 21–22.5 dB.
+
+  The fob's carrier moved up to 15 kHz (≈ 48 ppm) in the far presses (314.337–314.351 MHz vs 314.3516–314.3519 before): a cheap resonator pulled by hand, temperature or battery.

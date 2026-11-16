@@ -3,7 +3,7 @@
 Small and reliable: **50 Ω noise, FM, key fob, ESP32-C5 BLE (+ Wi-Fi for the Inspector only)**. It takes about 1.5–2 hours. One session = one day + one place + one setup. Every recording below gets this session's ID.
 
 **Before you start**
-- [ ] Choose the session ID: `S<yyyymmdd>-<place>`, e.g. `S20261114-lab`. Use the same ID for everything today. A second place on the same day gets its own ID (`S20261114-livingroom`).
+- [ ] Choose the session ID: `dd-mm-yyyy-place-note` (lowercase, words joined by `-`; the note is optional), e.g. `16-11-2026-home-whip-window`. The note says what is special about the setup: antenna and where it stands (`whip-window`, `duck-undertable`, `telescopic-balcony`). Use the same ID for everything recorded in one sitting with one setup; a new place or a changed antenna setup gets a new ID (`16-11-2026-livingroom-whip-floor`). Changing frequency, gain or the source distance does **not** (distance goes in `--distance`).
 - [ ] Tayf running (`python -m tayf serve`); the home page shows the **real HackRF** (mode pill "live", **not** "live · simulated").
 - [ ] Amp off, AGC off, LNA 20 dB inline amplifier **not** connected.
 - [ ] A text file or paper for the recording names (Tayf names them `live_<UTC time>_<kHz>kHz`; the Record button shows the name when you stop).
@@ -20,7 +20,7 @@ Read it:
 
 Then:
 ```bash
-python -m tayf ml-label data/recordings/<name>.sigmf-meta --label <CLASS> --session S20261114-lab --f <Hz> --bw <Hz> --source "<what>" --config "<settings>" --twin data/recordings/<off-name>.sigmf-meta --distance 2
+python -m tayf ml-label data/recordings/<name>.sigmf-meta --label <CLASS> --session 16-11-2026-home-whip-window --f <Hz> --bw <Hz> --source "<what>" --config "<settings>" --twin data/recordings/<off-name>.sigmf-meta --distance 2
 ```
 It prints the quality verdict and the reasons. **check** is fine to keep; the reason says why it is not counted as trusted. The label is written into the `.sigmf-meta` (SigMF annotation with `tayf:session`, source, condition, evidence) and into `data/real/labels.csv`.
 

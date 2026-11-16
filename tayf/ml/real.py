@@ -32,7 +32,25 @@ from ..paths import REAL_DIR
 from .labels import MOD_CLASSES
 from .spec import CHANNEL_OVERSAMPLE, SNIPPET_LEN
 
-SESSION_RE = re.compile(r"^S\d{8}-[a-z0-9]+(-[a-z0-9]+)*$")   # e.g. S20261114-lab, S20261114-livingroom-2
+# Session ID = dd-mm-yyyy-place[-note]: the date, where, and optionally what was special about the
+# setup (antenna, placement...). Lowercase letters/digits, words joined by "-". Examples:
+#   16-11-2026-home-whip-window, 17-11-2026-livingroom-duck-undertable, 18-11-2026-balcony
+SESSION_RE = re.compile(r"^(\d{2})-(\d{2})-(\d{4})-([a-z0-9]+)((?:-[a-z0-9]+)*)$")
+
+
+def parse_session(session: str) -> dict:
+    """{'date': date, 'place': str, 'note': str} of a session ID, or ValueError with examples."""
+    from datetime import date
+    m = SESSION_RE.match(session or "")
+    bad = (f"session {session!r} must be dd-mm-yyyy-place[-note], lowercase, words joined by '-', "
+           "e.g. 16-11-2026-home-whip-window or 17-11-2026-livingroom-duck-undertable")
+    if not m:
+        raise ValueError(bad)
+    try:
+        d = date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+    except ValueError:
+        raise ValueError(f"session {session!r}: {m.group(1)}-{m.group(2)}-{m.group(3)} is not a real date (dd-mm-yyyy)") from None
+    return {"date": d, "place": m.group(4), "note": m.group(5).lstrip("-").replace("-", " ")}
 CONDITIONS = ("source on", "source off", "empty band", "50 ohm load")
 HELD_OUT = ("DSSS", "OQPSK-HS", "4FSK-dPMR")   # real labels that are NOT classes (Unknown tests)
 MAX_READ_S = 2.0              # seconds read per check / per label (enough for >= 50 snippets)
@@ -158,8 +176,7 @@ def annotate(path: str | Path, label: str, session: str, f_hz: float, bw_hz: flo
     """Check the span and write a label annotation (SigMF core + tayf: fields) into the meta file.
     verified=False: the label is a belief, not proven by a controlled source (e.g. someone else's
     router); such spans are kept for looking at but never count as 'good'."""
-    if not SESSION_RE.match(session):
-        raise ValueError(f"session {session!r} must look like S20261114-lab (S + date + place)")
+    parse_session(session)
     if condition not in CONDITIONS:
         raise ValueError(f"condition must be one of {CONDITIONS}")
     if label not in MOD_CLASSES and label not in HELD_OUT:
