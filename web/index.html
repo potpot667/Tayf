@@ -10,6 +10,8 @@
   <header class="topbar">
     <a class="brand" href="#" id="home-link">Tayf <span class="ar">طيف</span></a>
     <span id="session-badge" class="badge">No session</span>
+    <span class="spacer"></span>
+    <button id="ds-chip" class="ds-chip" data-tip="The recording session: where new recordings and saved captures are filed (data/sessions/&lt;id&gt;/). Set it once per sitting: place and a short note about the setup. Click to start or switch.">&#128193; Recording session…</button>
   </header>
 
   <!-- Home: choose what to analyse -->
@@ -129,6 +131,7 @@
       </nav>
       <span class="spacer"></span>
       <button id="btn-live-back" class="live-only hidden" data-tip="Return to the scan you came from, with its range and gains.">&larr; Back to scan</button>
+      <button id="ds-chip2" class="ds-chip" data-tip="The recording session: where new recordings and saved captures are filed (data/sessions/&lt;id&gt;/). Set it once per sitting: place and a short note about the setup. Click to start or switch.">&#128193; Recording session…</button>
       <button id="btn-help" class="ghost-btn" data-tip="Mouse controls and help settings.">? Help</button>
     </header>
     <div id="rx-pop" class="help-pop rx-pop hidden"></div>
@@ -400,6 +403,26 @@
   <section id="inspector" class="hidden"></section>
   <div id="tip" class="tip hidden"></div>
 
+  <!-- Recording session: the folder new recordings and saved captures go into -->
+  <div id="ds-pop" class="help-pop ds-pop hidden">
+    <div class="ds-head"><b>Recording session</b><button id="ds-close" class="icon-btn" title="Close">&times;</button></div>
+    <div id="ds-current" class="ds-current small"></div>
+    <div class="ds-form">
+      <div class="small muted">New session (today, <span id="ds-today"></span>):</div>
+      <label class="ds-row"><span>Place</span><input id="ds-place" placeholder="home, lab, balcony, livingroom…"></label>
+      <label class="ds-row"><span>Note</span><input id="ds-note" placeholder="the setup: whip window, duck under table…"></label>
+      <label class="ds-row"><span>Antenna</span><select id="ds-antenna"></select></label>
+      <label class="ds-row"><span>Remarks</span><input id="ds-remarks" placeholder="optional: anything worth remembering"></label>
+      <div class="small">ID: <code id="ds-preview">–</code></div>
+      <div id="ds-err" class="warn small"></div>
+      <button id="ds-start" class="action primary">Start this session</button>
+    </div>
+    <div class="ds-form">
+      <div class="small muted">Or continue an earlier one:</div>
+      <div class="ds-row"><select id="ds-earlier"></select><button id="ds-continue" class="mini-btn">Continue</button></div>
+      <button id="ds-stop" class="mini-btn">No session (file into "unsorted")</button>
+    </div>
+  </div>
   <script src="/static/app.js"></script>
 </body>
 </html>

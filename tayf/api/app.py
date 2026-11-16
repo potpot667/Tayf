@@ -27,6 +27,7 @@ from ..sources.sweep import BIN_WIDTHS
 from ..receiver.profile import load_profile
 from ..store.db import Store
 from ..paths import DATA_DIR
+from ..store.layout import Layout, make_session_id, parse_session
 from .. import presets, synth
 
 WEB_DIR = Path(__file__).resolve().parents[2] / "web"
@@ -101,6 +102,14 @@ class ArmIn(BaseModel):
     repeat: bool = False                # keep waiting: re-arm after each capture (until stopped)
 
 
+class DataSessionIn(BaseModel):
+    id: str | None = None               # an existing / full ID (dd-mm-yyyy-place[-note]), or:
+    place: str | None = None            # free text, e.g. "living room"
+    note: str | None = None             # free text, e.g. "whip under table"
+    antenna: str | None = None
+    remarks: str | None = None
+
+
 class RecordIn(BaseModel):
     on: bool
 
@@ -138,11 +147,17 @@ def frame_bytes(f: SpectrumFrame) -> bytes:
 
 def create_app(data_dir: str | Path = DATA_DIR) -> FastAPI:
     data_dir = Path(data_dir).resolve()
-    rec_dir = data_dir / "recordings"
-    rec_dir.mkdir(parents=True, exist_ok=True)
+    layout = Layout(data_dir)
+    layout.test_signals.mkdir(parents=True, exist_ok=True)
     store = Store(data_dir / "tayf.db")
-    store.scan_folder(rec_dir)
-    manager = SessionManager(store, rec_dir)
+
+    def scan() -> None:
+        store.prune_missing_recordings()
+        for folder in layout.recording_folders():
+            store.scan_folder(folder)
+
+    scan()
+    manager = SessionManager(store, data_dir)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -172,7 +187,7 @@ def create_app(data_dir: str | Path = DATA_DIR) -> FastAPI:
     @app.get("/api/status")
     def status():
         return {"session": manager.status(), "recent_sessions": store.recent_sessions(),
-                "data_dir": str(data_dir)}
+                "data_dir": str(data_dir), "data_session": layout.current()}
 
     # --- antennas -------------------------------------------------------
     @app.get("/api/antennas")
@@ -194,8 +209,13 @@ def create_app(data_dir: str | Path = DATA_DIR) -> FastAPI:
     # --- recordings -----------------------------------------------------
     @app.get("/api/recordings")
     def recordings():
-        store.scan_folder(rec_dir)
-        return store.recordings()
+        scan()
+        rows = store.recordings()
+        for r in rows:                                       # which data session / folder it lives in
+            sid = layout.session_of(r["meta_path"])
+            r["session"] = sid
+            r["folder"] = sid or ("test signals" if Path(r["meta_path"]).parent == layout.test_signals else "unsorted")
+        return rows
 
     @app.post("/api/recordings/import")
     def import_recording(body: ImportIn):
@@ -220,14 +240,38 @@ def create_app(data_dir: str | Path = DATA_DIR) -> FastAPI:
     def make_synthetic(scene: str = "default"):
         """default: tone + WBFM + OOK at 100 MHz; am: AM at 120.700 MHz (1 kHz tone, 60 % depth)."""
         if scene == "am":
-            meta = synth.write_am(rec_dir / "synthetic_am")
+            meta = synth.write_am(layout.test_signals / "synthetic_am")
         elif scene == "wifi":
-            meta = synth.write_wifi(rec_dir / "synthetic_wifi")
+            meta = synth.write_wifi(layout.test_signals / "synthetic_wifi")
         elif scene == "default":
-            meta = synth.write_scene(rec_dir / "synthetic_scene")
+            meta = synth.write_scene(layout.test_signals / "synthetic_scene")
         else:
             raise HTTPException(400, "scene must be 'default', 'am' or 'wifi'")
         return {"id": store.add_recording(SigMFRecording.open(meta))}
+
+    # --- data sessions (folders that recordings and captures go into) ---------------
+    @app.get("/api/datasession")
+    def data_session():
+        cur = layout.current()
+        return {"current": layout.session_info(cur) if cur else None, "sessions": layout.list_sessions(),
+                "today": __import__("datetime").date.today().strftime("%d-%m-%Y")}
+
+    @app.post("/api/datasession")
+    def set_data_session(body: DataSessionIn):
+        try:
+            sid = body.id or make_session_id(body.place or "", body.note or "")
+            parse_session(sid)
+            info = layout.set_current(sid, body.antenna, body.remarks or "")
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        manager._changed()
+        return {"current": info}
+
+    @app.delete("/api/datasession")
+    def clear_data_session():
+        layout.set_current(None)
+        manager._changed()
+        return {"current": None}
 
     # --- session --------------------------------------------------------
     @app.get("/api/session")

@@ -28,29 +28,10 @@ import numpy as np
 
 from ..core.sigmf_io import SigMFRecording, meta_path_for
 from ..dsp.inspect import inspect
-from ..paths import REAL_DIR
+from ..store.layout import parse_session
 from .labels import MOD_CLASSES
 from .spec import CHANNEL_OVERSAMPLE, SNIPPET_LEN
 
-# Session ID = dd-mm-yyyy-place[-note]: the date, where, and optionally what was special about the
-# setup (antenna, placement...). Lowercase letters/digits, words joined by "-". Examples:
-#   16-11-2026-home-whip-window, 17-11-2026-livingroom-duck-undertable, 18-11-2026-balcony
-SESSION_RE = re.compile(r"^(\d{2})-(\d{2})-(\d{4})-([a-z0-9]+)((?:-[a-z0-9]+)*)$")
-
-
-def parse_session(session: str) -> dict:
-    """{'date': date, 'place': str, 'note': str} of a session ID, or ValueError with examples."""
-    from datetime import date
-    m = SESSION_RE.match(session or "")
-    bad = (f"session {session!r} must be dd-mm-yyyy-place[-note], lowercase, words joined by '-', "
-           "e.g. 16-11-2026-home-whip-window or 17-11-2026-livingroom-duck-undertable")
-    if not m:
-        raise ValueError(bad)
-    try:
-        d = date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
-    except ValueError:
-        raise ValueError(f"session {session!r}: {m.group(1)}-{m.group(2)}-{m.group(3)} is not a real date (dd-mm-yyyy)") from None
-    return {"date": d, "place": m.group(4), "note": m.group(5).lstrip("-").replace("-", " ")}
 CONDITIONS = ("source on", "source off", "empty band", "50 ohm load")
 HELD_OUT = ("DSSS", "OQPSK-HS", "4FSK-dPMR")   # real labels that are NOT classes (Unknown tests)
 MAX_READ_S = 2.0              # seconds read per check / per label (enough for >= 50 snippets)
@@ -59,7 +40,62 @@ CHANNEL_RATIO = 4.0           # snippet sample rate / OBW (spec allows 3-8; synt
 PER_RECORDING = 50            # snippets per labelled span at most (one recording must not dominate)
 SNIPPET_MIN_SNR_DB = 3.0      # signal snippets: in-band SNR estimate needed to keep one (skips gaps between bursts)
 QUALITY = {"clip_pct_max": 0.01, "adc_dbfs": (-30.0, -12.0), "snr_min_db": 10.0}
-LABELS_CSV = REAL_DIR / "labels.csv"
+AUTO = "auto"                  # labels.csv of the file's own session folder
+
+
+def session_folder_of(path: str | Path) -> Path | None:
+    """sessions/<id>/ (or unsorted/) holding a recording or capture: <folder>/recordings|captures/<file>."""
+    p = Path(path).resolve()
+    if p.parent.name in ("recordings", "captures"):
+        return p.parent.parent
+    return None
+
+
+def session_id_of(path: str | Path) -> str | None:
+    f = session_folder_of(path)
+    if f is None or f.parent.name != "sessions":
+        return None
+    try:
+        parse_session(f.name)
+        return f.name
+    except ValueError:
+        return None
+
+
+LABEL_COLUMNS = ["file", "kind", "label", "condition", "frequency_MHz", "width_kHz", "from_s", "to_s", "distance_m",
+                 "source", "config", "twin", "verified", "quality", "reasons", "snr_dB", "obw_kHz",
+                 "antenna", "lna_dB", "vga_dB", "labelled"]
+
+
+def write_labels_csv(folder: str | Path) -> Path:
+    """Regenerate <session>/labels.csv from the labels inside the session's files (the files are
+    the truth; the table is a readable copy, rewritten after every label)."""
+    folder = Path(folder)
+    rows = []
+    for kind in ("recordings", "captures"):
+        for meta_path in sorted((folder / kind).glob("*.sigmf-meta")):
+            meta = json.loads(meta_path.read_text())
+            g = meta.get("global", {})
+            for a in meta.get("annotations", []):
+                if not (a.get("core:label") and a.get("tayf:session")):     # Tayf labels only (not e.g. synthetic truth)
+                    continue
+                fs = g.get("core:sample_rate") or 1
+                ev = a.get("tayf:evidence") or {}
+                lo, hi = a.get("core:freq_lower_edge"), a.get("core:freq_upper_edge")
+                rows.append([meta_path.name.removesuffix(".sigmf-meta"), kind[:-1], a["core:label"], a.get("tayf:condition"),
+                             round((lo + hi) / 2e6, 6) if lo else None, round((hi - lo) / 1e3, 1) if lo else None,
+                             round(a.get("core:sample_start", 0) / fs, 3),
+                             round((a.get("core:sample_start", 0) + a.get("core:sample_count", 0)) / fs, 3),
+                             a.get("tayf:distance_m"), a.get("tayf:source_device"), a.get("tayf:config"), a.get("tayf:twin"),
+                             a.get("tayf:label_verified"), a.get("tayf:quality"), "; ".join(a.get("tayf:quality_reasons") or []),
+                             ev.get("snr_db"), round(ev["obw_hz"] / 1e3, 1) if ev.get("obw_hz") else None,
+                             g.get("tayf:antenna_id"), g.get("tayf:lna_gain_db"), g.get("tayf:vga_gain_db"), a.get("tayf:labelled")])
+    out = folder / "labels.csv"
+    with open(out, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(LABEL_COLUMNS)
+        w.writerows(rows)
+    return out
 
 
 def _open(path: str | Path) -> SigMFRecording:
@@ -169,13 +205,24 @@ def _verdict(ev: dict, condition: str, twin_ev: dict | None, verified: bool = Tr
     return ("good" if ok else "check"), why
 
 
-def annotate(path: str | Path, label: str, session: str, f_hz: float, bw_hz: float, condition: str = "source on",
+def annotate(path: str | Path, label: str, session: str | None, f_hz: float, bw_hz: float, condition: str = "source on",
              source: str = "", config: str = "", t0_s: float = 0.0, t1_s: float | None = None,
              twin: str | Path | None = None, distance_m: float | None = None, family: str | None = None,
-             notes: str = "", verified: bool = True, labels_csv: str | Path | None = LABELS_CSV) -> dict:
+             notes: str = "", verified: bool = True, labels_csv: str | Path | None = AUTO) -> dict:
     """Check the span and write a label annotation (SigMF core + tayf: fields) into the meta file.
     verified=False: the label is a belief, not proven by a controlled source (e.g. someone else's
-    router); such spans are kept for looking at but never count as 'good'."""
+    router); such spans are kept for looking at but never count as 'good'.
+
+    session: None = the session of the folder the file is in (data/sessions/<id>/...); given, it
+    must match that folder. labels_csv: AUTO = regenerate the session's labels.csv; a path =
+    append one row there (tests); None = no table."""
+    own = session_id_of(path)
+    if session is None:
+        if own is None:
+            raise ValueError("This file is not inside a session folder: give the session ID")
+        session = own
+    elif own is not None and own != session:
+        raise ValueError(f"This file belongs to session {own}, not {session}")
     parse_session(session)
     if condition not in CONDITIONS:
         raise ValueError(f"condition must be one of {CONDITIONS}")
@@ -208,7 +255,11 @@ def annotate(path: str | Path, label: str, session: str, f_hz: float, bw_hz: flo
     sessions = sorted({x.get("tayf:session") for x in meta["annotations"] if x.get("tayf:session")})
     meta["global"]["tayf:sessions"] = sessions
     rec.meta_path.write_text(json.dumps(meta, indent=2))
-    if labels_csv:
+    if labels_csv == AUTO:
+        f = session_folder_of(rec.meta_path)
+        if f is not None:
+            write_labels_csv(f)
+    elif labels_csv:
         p = Path(labels_csv)
         p.parent.mkdir(parents=True, exist_ok=True)
         new = not p.exists()

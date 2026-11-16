@@ -24,8 +24,5 @@ def _data_dir() -> Path:
 
 
 DATA_DIR = _data_dir()
-RECORDINGS_DIR = DATA_DIR / "recordings"
-OBSERVATIONS_DIR = DATA_DIR / "observations"
 RECEIVER_DIR = DATA_DIR / "receiver"
 ML_DIR = DATA_DIR / "ml"
-REAL_DIR = DATA_DIR / "real"

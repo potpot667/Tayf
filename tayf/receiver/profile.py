@@ -35,7 +35,8 @@ def save_profile(profile: dict, condition: str, folder: str | Path = PROFILE_DIR
     data = {"created": now.isoformat(timespec="seconds"), "condition": condition, **_clean(profile)}
     text = json.dumps(data, indent=1)
     tag = condition.replace(" ", "_")
-    dated = folder / f"profile_{now:%Y%m%d_%H%M%S}_{tag}.json"
+    (folder / "history").mkdir(exist_ok=True)
+    dated = folder / "history" / f"profile_{now:%Y-%m-%d_%H-%M-%S}_{tag}.json"
     dated.write_text(text)
     (folder / "profile.json").write_text(text)
     return dated

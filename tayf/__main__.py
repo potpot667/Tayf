@@ -4,7 +4,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from .paths import DATA_DIR, ML_DIR, OBSERVATIONS_DIR, RECORDINGS_DIR
+from .paths import DATA_DIR, ML_DIR
+from .store.layout import Layout
 
 
 def main() -> None:
@@ -38,7 +39,7 @@ def main() -> None:
 
     lb = sub.add_parser("ml-label", help="Label a span of a real recording (SigMF annotation + data/real/labels.csv)")
     lb.add_argument("recording"); lb.add_argument("--label", required=True)
-    lb.add_argument("--session", required=True, help="dd-mm-yyyy-place[-note], e.g. 16-11-2026-home-whip-window")
+    lb.add_argument("--session", help="dd-mm-yyyy-place[-note]; default: the session folder the file is in")
     lb.add_argument("--f", type=float, required=True); lb.add_argument("--bw", type=float, required=True)
     lb.add_argument("--condition", default="source on", help="source on | source off | empty band | 50 ohm load")
     lb.add_argument("--source", default=""); lb.add_argument("--config", default="")
@@ -46,6 +47,9 @@ def main() -> None:
     lb.add_argument("--family"); lb.add_argument("--notes", default="")
     lb.add_argument("--t0", type=float, default=0.0); lb.add_argument("--t1", type=float)
     lb.add_argument("--unverified", action="store_true", help="label not proven by a controlled source")
+
+    og = sub.add_parser("data-organize", help="Move old flat-layout files into data/sessions/... (dry run unless --apply)")
+    og.add_argument("--apply", action="store_true")
 
     rb = sub.add_parser("ml-real-build", help="Cut all labelled real recordings into examples + features")
     rb.add_argument("--out", default=str(ML_DIR / "real_v1"))
@@ -71,11 +75,11 @@ def main() -> None:
     elif a.cmd == "synth":
         from .synth import write_am, write_scene, write_wifi
         if a.scene == "wifi":
-            print(write_wifi(Path(a.out or RECORDINGS_DIR / "synthetic_wifi"), datatype=a.datatype))
+            print(write_wifi(Path(a.out or DATA_DIR / "test-signals" / "synthetic_wifi"), datatype=a.datatype))
         elif a.scene == "am":
-            print(write_am(Path(a.out or RECORDINGS_DIR / "synthetic_am"), datatype=a.datatype))
+            print(write_am(Path(a.out or DATA_DIR / "test-signals" / "synthetic_am"), datatype=a.datatype))
         else:
-            print(write_scene(Path(a.out or RECORDINGS_DIR / "synthetic_scene"), datatype=a.datatype))
+            print(write_scene(Path(a.out or DATA_DIR / "test-signals" / "synthetic_scene"), datatype=a.datatype))
     elif a.cmd == "ml-synth":
         from .ml.dataset import generate_synthetic
         print(generate_synthetic(a.out, a.per_class, a.seed))
@@ -93,11 +97,20 @@ def main() -> None:
         print(f"{ann['core:label']} ({ann['tayf:condition']}) in {a.session}: quality {ann['tayf:quality']}")
         for r in ann["tayf:quality_reasons"]:
             print("  -", r)
+    elif a.cmd == "data-organize":
+        from .store.organize import apply as do_apply, plan
+        steps = plan(DATA_DIR)
+        for st in steps:
+            dst = st["dst"].relative_to(DATA_DIR) if st["dst"] is not None else "-"
+            print(f"{st['kind']:12s} {Path(st['src_meta']).name:48s} -> {dst}")
+        if a.apply:
+            do_apply(DATA_DIR, steps)
+        else:
+            print(f"\n{len(steps)} files. Dry run: nothing changed. Run again with --apply to do it.")
     elif a.cmd == "ml-real-build":
-        from glob import glob
         from .ml.dataset import extract_features
         from .ml.real import build_dataset
-        paths = glob(str(RECORDINGS_DIR / "*.sigmf-meta")) + glob(str(OBSERVATIONS_DIR / "*.sigmf-meta"))
+        paths = Layout(DATA_DIR).all_meta_files()
         print(build_dataset(paths, a.out, include_check=not a.good_only))
         extract_features(a.out, workers=1)
     elif a.cmd == "import-raw":

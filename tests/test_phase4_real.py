@@ -59,7 +59,7 @@ def test_flat_channel_keeps_a_flat_noise_floor():
 
 def test_session_id_is_date_place_and_optional_note():
     from datetime import date
-    from tayf.ml.real import parse_session
+    from tayf.store.layout import parse_session
     assert parse_session("16-11-2026-home-whip-window") == {"date": date(2026, 11, 16), "place": "home", "note": "whip window"}
     assert parse_session("18-11-2026-balcony")["note"] == ""
     for bad in ["S20261116-home", "2026-11-16-home", "16-11-2026", "16-11-2026-Home", "16-11-2026-home_whip", "16-13-2026-home"]:

@@ -119,6 +119,14 @@ class Store:
         rows = self._q("SELECT * FROM recordings WHERE id = ?", (recording_id,))
         return rows[0] if rows else None
 
+    def prune_missing_recordings(self) -> int:
+        """Forget recordings whose files no longer exist (moved or deleted)."""
+        gone = [r["id"] for r in self._q("SELECT id, meta_path FROM recordings") if not Path(r["meta_path"]).exists()]
+        for rid in gone:
+            self._x("UPDATE sessions SET recording_id = NULL WHERE recording_id = ?", (rid,))
+            self._x("DELETE FROM recordings WHERE id = ?", (rid,))
+        return len(gone)
+
     def scan_folder(self, folder: str | Path) -> int:
         """Register every SigMF recording in a folder. Returns how many were found."""
         n = 0

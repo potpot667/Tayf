@@ -1,3 +1,4 @@
+from pathlib import Path
 """Phase 2 live mode, tested with the simulated HackRF (no hardware needed)."""
 import time
 
@@ -86,8 +87,10 @@ def test_record_from_live_with_retune(tmp_path):
         m.control({"center_hz": 101.3e6})
         time.sleep(0.6)
         saved = m.stop_recording()
-        assert saved["segments"] == 2 and "." not in saved["name"]
-        rec = SigMFRecording.open(tmp_path / "rec" / f"{saved['name']}.sigmf-meta")
+        assert saved["segments"] == 2 and saved["name"].endswith("_98.500MHz") and saved["session"] is None
+        assert Path(saved["path"]).parent == tmp_path / "rec" / "unsorted" / "recordings"   # no data session set
+        rec = SigMFRecording.open(saved["path"])
+        assert rec.meta["global"]["tayf:kind"] == "recording" and rec.meta["global"]["tayf:tuned_hz"] == 98.5e6
         assert rec.duration_s == pytest.approx(1.2, abs=0.3)
         caps = rec.meta["captures"]
         assert caps[0]["core:frequency"] == 98.7e6 and caps[1]["core:frequency"] == 101.5e6

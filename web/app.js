@@ -668,7 +668,7 @@ function showRecording(st) {
   } else {
     btn.innerHTML = "&#9679; Record";
     const s = st.last_saved;
-    info.textContent = s ? `Saved ${s.name} (${s.seconds} s, ${s.mbytes} MB): it is in the recordings list on the home page.` : "";
+    info.textContent = s ? `Saved ${s.name} (${s.seconds} s, ${s.mbytes} MB) in ${s.session ? "session " + s.session : "unsorted (no recording session set)"}.` : "";
   }
 }
 
@@ -1657,11 +1657,56 @@ $("btn-back").onclick = $("home-link").onclick = async (e) => {
   showView("home"); loadHome();
 };
 
+// ---------- Recording session: the folder new recordings and saved captures go into ----------
+const DS = { current: null, sessions: [], today: "" };
+function slugWords(s) { return (s || "").toLowerCase().match(/[a-z0-9]+/g) || []; }
+function dsPreview() {
+  const p = slugWords($("ds-place").value).join(""), n = slugWords($("ds-note").value).join("-");
+  return p ? `${DS.today}-${p}${n ? "-" + n : ""}` : "";
+}
+async function loadDataSession() {
+  let d;
+  try { d = await api("/api/datasession"); } catch (e) { return; }
+  Object.assign(DS, d);
+  const cur = d.current;
+  for (const id of ["ds-chip", "ds-chip2"]) {
+    const el = $(id);
+    el.innerHTML = cur ? `&#128193; ${esc(cur.id)}` : "&#128193; No recording session";
+    el.classList.toggle("none", !cur);
+  }
+  $("ds-today").textContent = d.today;
+  $("ds-current").classList.toggle("none", !cur);
+  $("ds-current").innerHTML = cur
+    ? `New recordings and saved captures go into <b>${esc(cur.id)}</b>` +
+      `<div class="muted">place ${esc(cur.place)}${cur.note ? " · " + esc(cur.note) : ""}${cur.antenna ? " · antenna " + esc(cur.antenna) : ""}</div>`
+    : 'No session set: new files go into <b>unsorted</b>. Start one below.';
+  $("ds-earlier").innerHTML = d.sessions.map((s) => `<option value="${esc(s.id)}">${esc(s.id)} (${s.recordings} rec, ${s.captures} capt)</option>`).join("")
+    || "<option value=''>none yet</option>";
+  $("ds-antenna").innerHTML = '<option value="">–</option>' + (S.antennas || []).map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("");
+}
+function toggleDsPop(show) {
+  const pop = $("ds-pop");
+  pop.classList.toggle("hidden", show === undefined ? !pop.classList.contains("hidden") : !show);
+  if (!pop.classList.contains("hidden")) { $("ds-err").textContent = ""; loadDataSession(); }
+}
+$("ds-chip").onclick = $("ds-chip2").onclick = (e) => { e.stopPropagation(); toggleDsPop(); };
+$("ds-close").onclick = () => toggleDsPop(false);
+for (const id of ["ds-place", "ds-note"]) $(id).oninput = () => { $("ds-preview").textContent = dsPreview() || "–"; };
+async function setDataSession(body) {
+  try { await api("/api/datasession", { method: "POST", body }); }
+  catch (e) { $("ds-err").textContent = e.message; return; }
+  await loadDataSession(); toggleDsPop(false);
+}
+$("ds-start").onclick = () => setDataSession({ place: $("ds-place").value, note: $("ds-note").value,
+  antenna: $("ds-antenna").value || null, remarks: $("ds-remarks").value });
+$("ds-continue").onclick = () => $("ds-earlier").value && setDataSession({ id: $("ds-earlier").value });
+$("ds-stop").onclick = async () => { await api("/api/datasession", { method: "DELETE" }); await loadDataSession(); toggleDsPop(false); };
+
 async function loadHome() {
   const [recs, ants, st] = await Promise.all([api("/api/recordings"), api("/api/antennas"), api("/api/status")]);
   $("rec-empty").classList.toggle("hidden", recs.length > 0);
   $("rec-table").querySelector("tbody").innerHTML = recs.map((r) => `
-    <tr><td>${esc(r.name)}<div class="muted small">${esc(r.description)}</div></td>
+    <tr><td>${esc(r.name)}<div class="muted small">&#128193; ${esc(r.folder || "")} · ${esc(r.description)}</div></td>
     <td>${fmtHz(r.center_freq_hz)}</td><td>${fmtRate(r.sample_rate_hz)}</td><td>${fmtDur(r.duration_s)}</td>
     <td>${esc(r.datatype)}</td><td>${r.comparable ? "comparable" : '<span class="muted">not comparable</span>'}</td>
     <td><button data-open="${r.id}">Analyze</button></td></tr>`).join("");
@@ -1669,6 +1714,7 @@ async function loadHome() {
     <tr data-ant="${esc(a.id)}"><td class="ant-thumb">${antennaSvg(a)}</td><td>${esc(a.name)}</td><td>${fmtHz(a.freq_min_hz, 1)} – ${fmtHz(a.freq_max_hz, 1)}</td>
     <td>${a.gain_dbi == null ? "–" : a.gain_dbi + " dBi"}</td><td>${esc(a.uses)}</td><td class="muted">${esc(a.notes)}</td></tr>`).join("");
   S.antennas = ants;
+  loadDataSession();
   const antOpts = ants.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("");
   $("import-antenna").innerHTML = '<option value="">unknown</option>' + antOpts;
   $("sel-antenna").innerHTML = '<option value="">none selected</option>' + antOpts;

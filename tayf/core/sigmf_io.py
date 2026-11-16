@@ -48,7 +48,7 @@ def meta_path_for(path: str | Path) -> Path:
     p = Path(path)
     if p.suffix in (".sigmf-data", ".sigmf-meta"):
         p = p.with_suffix("")
-    return p.with_suffix(".sigmf-meta")
+    return p.with_name(p.name + ".sigmf-meta")            # names may contain dots (98.000MHz)
 
 
 def to_complex(raw: np.ndarray, datatype: str) -> np.ndarray:

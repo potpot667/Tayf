@@ -5,16 +5,18 @@ the HackRF. Everything downstream asks the manager for frames.
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
 from ..core.models import IQBlock, SpectrumFrame, SweepFrame, utc_now
-from ..paths import RECORDINGS_DIR
+from ..paths import DATA_DIR
+from ..store.layout import Layout, parse_session
 from ..core.models import ReceiverSettings
 from ..core.sigmf_io import SigMFRecording, to_complex, write_recording
 from ..dsp.dc import remove_dc
@@ -63,17 +65,16 @@ class ActiveSession:
 
 
 class SessionManager:
-    def __init__(self, store: Store, recordings_dir: str | Path = RECORDINGS_DIR):
+    def __init__(self, store: Store, data_dir: str | Path = DATA_DIR):
         self.store = store
-        self.recordings_dir = Path(recordings_dir)
+        self.layout = Layout(data_dir)            # where recordings and captures go (store/layout.py)
         self.last_saved: dict | None = None     # the most recent recording made from live
         self.checking = False                   # a Receiver Check is changing the gains
         self.agc: AGC | None = None             # automatic gain control (live), None = off
-        self.profile_dir = self.recordings_dir.parent / "receiver"
-        self.obs_dir = self.recordings_dir.parent / "observations"   # I/Q of SAVED observations
+        self.profile_dir = self.layout.receiver
         # Inspections of the current session: kept (with their I/Q in a temporary folder)
-        # until the session ends; the user saves the ones worth keeping.
-        self.tmp_dir = self.recordings_dir.parent / "session_iq"
+        # until the session ends; the user saves the ones worth keeping (into the data session's captures/).
+        self.tmp_dir = self.layout.tmp
         self._insp: dict[str, dict] = {}                  # key -> {"r", "iq", "health", "session", ...}
         self._clear_tmp()
         # Detection (Phase 3): detector + tracker run on every displayed frame
@@ -385,11 +386,12 @@ class SessionManager:
             m["note"] = note
         oid, hist = self.store.save_observation(e["session"], e["origin"], m, r["settings"], e["health"])
         src = SigMFRecording.open(e["iq"]).meta_path
-        dst = self.obs_dir / f"obs_{oid:05d}_{r['requested_hz'] / 1e3:.0f}kHz"
-        self.obs_dir.mkdir(parents=True, exist_ok=True)
+        sid = self.layout.current()
+        dst = self.layout.capture_base(datetime.fromisoformat(r["time"]), r.get("f_center_hz") or r["requested_hz"], oid, sid)
         for ext in (".sigmf-data", ".sigmf-meta"):
-            src.with_suffix(ext).replace(dst.with_suffix(ext))
-        meta = dst.with_suffix(".sigmf-meta")
+            src.with_suffix(ext).replace(dst.with_name(dst.name + ext))
+        meta = dst.with_name(dst.name + ".sigmf-meta")
+        self.layout.describe_capture(meta, r, e.get("origin"), oid, sid)
         self.store.set_observation_iq(oid, str(meta.resolve()))
         r.update({"observation_id": oid, "saved": True, "iq_path": str(meta), "history": {**hist, "saved": True}})
         e["iq"] = meta
@@ -637,10 +639,11 @@ class SessionManager:
             if a.mode != "live":
                 raise RuntimeError("Recording is only available in live mode")
             src = a.source
-            stamp = utc_now().strftime("%Y%m%d_%H%M%S")
-            name = f"live_{stamp}_{src.tuned_hz / 1e3:.0f}kHz"     # no dots: they look like extensions
-            src.start_recording(self.recordings_dir / name,
-                                description=f"Recorded live, tuned to {src.tuned_hz / 1e6:.3f} MHz")
+            sid = self.layout.current()
+            base = self.layout.recording_base(utc_now(), src.tuned_hz, sid)
+            w = src.start_recording(base, description=f"Recorded live, tuned to {src.tuned_hz / 1e6:.3f} MHz"
+                                                       + (f" (session {sid})" if sid else ""))
+            w.extra_global.update({**self.layout.session_tags(sid, "recording"), "tayf:tuned_hz": src.tuned_hz})
             self._changed()
             return src.recording_status()
 
@@ -653,7 +656,8 @@ class SessionManager:
             meta = a.source.stop_recording()
             rec = SigMFRecording.open(meta)
             rid = self.store.add_recording(rec)
-            self.last_saved = {"id": rid, "name": rec.name, "seconds": round(rec.duration_s, 1),
+            self.last_saved = {"id": rid, "name": rec.name, "path": str(rec.meta_path),
+                               "session": self.layout.session_of(rec.meta_path), "seconds": round(rec.duration_s, 1),
                                "mbytes": round(rec.n_samples * 2 / 1e6, 1),
                                "segments": len(rec.meta["captures"])}
             self._changed()

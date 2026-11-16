@@ -8,7 +8,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 
 def test_data_dir_is_the_project_folder_from_any_working_directory(tmp_path):
     code = ("import tayf; from tayf.paths import DATA_DIR; from tayf.receiver.profile import PROFILE_DIR; "
-            "from tayf.ml.real import LABELS_CSV; print(DATA_DIR); print(PROFILE_DIR); print(LABELS_CSV)")
+            "from tayf.store.layout import DEFAULT; print(DATA_DIR); print(PROFILE_DIR); print(DEFAULT.sessions)")
     out = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, check=True,
                          env={k: v for k, v in __import__("os").environ.items() if k != "TAYF_DATA"}).stdout.split("\n")
     assert Path(out[0]) == PROJECT / "data"
