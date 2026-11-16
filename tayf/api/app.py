@@ -26,6 +26,7 @@ from ..sources.radio import FREQ_RANGE, LNA_STEPS, SAMPLE_RATES, VGA_STEPS, find
 from ..sources.sweep import BIN_WIDTHS
 from ..receiver.profile import load_profile
 from ..store.db import Store
+from ..paths import DATA_DIR
 from .. import presets, synth
 
 WEB_DIR = Path(__file__).resolve().parents[2] / "web"
@@ -134,7 +135,7 @@ def frame_bytes(f: SpectrumFrame) -> bytes:
     return header + np.asarray(f.power_dbfs, dtype="<f4").tobytes()
 
 
-def create_app(data_dir: str | Path = "data") -> FastAPI:
+def create_app(data_dir: str | Path = DATA_DIR) -> FastAPI:
     data_dir = Path(data_dir).resolve()
     rec_dir = data_dir / "recordings"
     rec_dir.mkdir(parents=True, exist_ok=True)

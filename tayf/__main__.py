@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+from .paths import DATA_DIR, ML_DIR, OBSERVATIONS_DIR, RECORDINGS_DIR
+
 
 def main() -> None:
     p = argparse.ArgumentParser(prog="tayf")
@@ -12,7 +14,7 @@ def main() -> None:
     s = sub.add_parser("serve", help="Run the dashboard")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8000)
-    s.add_argument("--data", default="data", help="Folder for the database and recordings")
+    s.add_argument("--data", default=str(DATA_DIR), help="Folder for the database and recordings (default: the project's data folder)")
 
     g = sub.add_parser("synth", help="Write a synthetic test recording")
     g.add_argument("--scene", default="default", choices=["default", "am", "wifi"],
@@ -21,12 +23,12 @@ def main() -> None:
     g.add_argument("--datatype", default="ci8", choices=["ci8", "ci16_le", "cf32_le"])
 
     d = sub.add_parser("ml-synth", help="Generate the synthetic modulation dataset (Phase 4)")
-    d.add_argument("--out", default="data/ml/synthetic_v1")
+    d.add_argument("--out", default=str(ML_DIR / "synthetic_v1"))
     d.add_argument("--per-class", type=int, default=2000)
     d.add_argument("--seed", type=int, default=0)
 
     fe = sub.add_parser("ml-features", help="Extract modulation features for a dataset (Phase 4)")
-    fe.add_argument("--data", default="data/ml/synthetic_v1")
+    fe.add_argument("--data", default=str(ML_DIR / "synthetic_v1"))
     fe.add_argument("--workers", type=int, default=None)
 
     ck = sub.add_parser("ml-check", help="Quality check of a recording at a frequency (before labelling)")
@@ -46,7 +48,7 @@ def main() -> None:
     lb.add_argument("--unverified", action="store_true", help="label not proven by a controlled source")
 
     rb = sub.add_parser("ml-real-build", help="Cut all labelled real recordings into examples + features")
-    rb.add_argument("--out", default="data/ml/real_v1")
+    rb.add_argument("--out", default=str(ML_DIR / "real_v1"))
     rb.add_argument("--good-only", action="store_true")
 
     r = sub.add_parser("import-raw", help="Add SigMF metadata to a raw I/Q file (e.g. hackrf_transfer)")
@@ -64,15 +66,16 @@ def main() -> None:
     if a.cmd == "serve":
         import uvicorn
         from .api.app import create_app
+        print(f"Tayf data folder (database, recordings, observations): {Path(a.data).resolve()}")
         uvicorn.run(create_app(a.data), host=a.host, port=a.port)
     elif a.cmd == "synth":
         from .synth import write_am, write_scene, write_wifi
         if a.scene == "wifi":
-            print(write_wifi(Path(a.out or "data/recordings/synthetic_wifi"), datatype=a.datatype))
+            print(write_wifi(Path(a.out or RECORDINGS_DIR / "synthetic_wifi"), datatype=a.datatype))
         elif a.scene == "am":
-            print(write_am(Path(a.out or "data/recordings/synthetic_am"), datatype=a.datatype))
+            print(write_am(Path(a.out or RECORDINGS_DIR / "synthetic_am"), datatype=a.datatype))
         else:
-            print(write_scene(Path(a.out or "data/recordings/synthetic_scene"), datatype=a.datatype))
+            print(write_scene(Path(a.out or RECORDINGS_DIR / "synthetic_scene"), datatype=a.datatype))
     elif a.cmd == "ml-synth":
         from .ml.dataset import generate_synthetic
         print(generate_synthetic(a.out, a.per_class, a.seed))
@@ -94,7 +97,7 @@ def main() -> None:
         from glob import glob
         from .ml.dataset import extract_features
         from .ml.real import build_dataset
-        paths = glob("data/recordings/*.sigmf-meta") + glob("data/observations/*.sigmf-meta")
+        paths = glob(str(RECORDINGS_DIR / "*.sigmf-meta")) + glob(str(OBSERVATIONS_DIR / "*.sigmf-meta"))
         print(build_dataset(paths, a.out, include_check=not a.good_only))
         extract_features(a.out, workers=1)
     elif a.cmd == "import-raw":

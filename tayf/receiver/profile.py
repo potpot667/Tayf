@@ -11,8 +11,9 @@ import json
 from pathlib import Path
 
 from ..core.models import utc_now
+from ..paths import RECEIVER_DIR
 
-PROFILE_DIR = Path("data") / "receiver"
+PROFILE_DIR = RECEIVER_DIR
 CONDITIONS = ("antenna removed", "50 ohm load")
 
 

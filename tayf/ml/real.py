@@ -28,6 +28,7 @@ import numpy as np
 
 from ..core.sigmf_io import SigMFRecording, meta_path_for
 from ..dsp.inspect import inspect
+from ..paths import REAL_DIR
 from .labels import MOD_CLASSES
 from .spec import CHANNEL_OVERSAMPLE, SNIPPET_LEN
 
@@ -40,7 +41,7 @@ CHANNEL_RATIO = 4.0           # snippet sample rate / OBW (spec allows 3-8; synt
 PER_RECORDING = 50            # snippets per labelled span at most (one recording must not dominate)
 SNIPPET_MIN_SNR_DB = 3.0      # signal snippets: in-band SNR estimate needed to keep one (skips gaps between bursts)
 QUALITY = {"clip_pct_max": 0.01, "adc_dbfs": (-30.0, -12.0), "snr_min_db": 10.0}
-LABELS_CSV = Path("data/real/labels.csv")
+LABELS_CSV = REAL_DIR / "labels.csv"
 
 
 def _open(path: str | Path) -> SigMFRecording:

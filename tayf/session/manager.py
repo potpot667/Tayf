@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from ..core.models import IQBlock, SpectrumFrame, SweepFrame, utc_now
+from ..paths import RECORDINGS_DIR
 from ..core.models import ReceiverSettings
 from ..core.sigmf_io import SigMFRecording, to_complex, write_recording
 from ..dsp.dc import remove_dc
@@ -62,7 +63,7 @@ class ActiveSession:
 
 
 class SessionManager:
-    def __init__(self, store: Store, recordings_dir: str | Path = "data/recordings"):
+    def __init__(self, store: Store, recordings_dir: str | Path = RECORDINGS_DIR):
         self.store = store
         self.recordings_dir = Path(recordings_dir)
         self.last_saved: dict | None = None     # the most recent recording made from live
