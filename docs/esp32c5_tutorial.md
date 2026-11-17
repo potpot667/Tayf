@@ -14,6 +14,32 @@ each with a source-off twin.
 
 ---
 
+## Arduino route (use this if you have the Arduino IDE; it replaces Parts 1, 2, 3 and 5)
+
+The sketches are in `firmware/arduino/`:
+- `tayf_ble_adv/tayf_ble_adv.ino`
+- `tayf_wifi_tx/tayf_wifi_tx.ino`
+
+They do the same as the ESP-IDF firmware. One difference: BLE advertises on all three advertising channels, because the Arduino BLE library has no channel setting. Tayf only looks at 2402 MHz, so this changes nothing for the recordings.
+
+1. **Tools → Board → Boards Manager**, search **esp32** ("by Espressif Systems"). The version must be **3.3.0 or newer**, the first with ESP32-C5. Update it if older.
+2. Plug in the board. **Tools → Board → esp32 → ESP32C5 Dev Module**, and **Tools → Port →** the new COM port.
+3. Test: **File → Examples → 01.Basics → Blink**, or any simple sketch with `Serial.println`, then **Upload**. If the upload fails with "Failed to connect": hold **BOOT**, tap **RESET**, release BOOT, upload again.
+4. If the Serial Monitor shows nothing on the board's USB port: **Tools → USB CDC On Boot → Enabled**, then upload again.
+5. **BLE:**
+   - open `firmware/arduino/tayf_ble_adv/tayf_ble_adv.ino`, **Upload**, Serial Monitor at **115200**;
+   - expect `TAYF-BLE: advertising every 20 ms …`; your phone (nRF Connect) lists **TAYF-BLE**;
+   - then continue with **Part 3 step 4** (Tayf check) and **Part 4** (record BLE).
+6. **Wi-Fi:**
+   - open `firmware/arduino/tayf_wifi_tx/tayf_wifi_tx.ino`, **Upload**;
+   - expect `TAYF-WIFI: rate config OK (ESP_OK)`, then `1000 frames sent, 0 refused` every few seconds;
+   - then continue with **Part 5 step 4** and **Part 6**;
+   - for DSSS: set `TAYF_MODE 0` and `TAYF_INTERVAL_MS 20` at the top of the sketch and upload again.
+
+Compile errors on the first try are possible (never compiled here): copy the `error:` lines to Claude.
+
+---
+
 ## What you need
 
 - [ ] ESP32-C5 dev board and a **data** USB cable. Some cables only charge: if no COM port appears, try another cable.
