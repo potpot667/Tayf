@@ -1,0 +1,137 @@
+"""Modulation estimate for one Inspector capture (Phase 4 backend; no UI).
+
+    classify_capture(x, fs, fc, f_center_hz, obw_hz, ...) -> dict
+
+Order of evidence (strongest first):
+  1. refusals - reasons the ML answer would not mean anything: no signal, LO (DC spike) inside the
+     channel, channel narrower than 3x the signal (out of the example spec, e.g. Wi-Fi at 20 MS/s);
+  2. rule     - a noise-like wideband signal (the Inspector's OFDM-like check) that the ML cannot
+     take (out of spec) is reported as "Noise-like wideband" (OFDM or DSSS: the check cannot tell
+     them apart), with Wi-Fi as a family hypothesis, marked as a rule;
+  3. ML       - the frozen XGBoost on burst-aligned 4096-sample windows of the signal's channel,
+     soft vote over the valid windows, Unknown below 0.6 confidence / 0.6 agreement
+     (tayf.ml.signal_level; evaluation: tayf.ml.signal_eval, reports in data/ml/signal_eval_v2_burst).
+Signal families are added as HYPOTHESES only (labels.families_for).
+"""
+from __future__ import annotations
+
+import time
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+
+from ..paths import ML_DIR
+from . import signal_level as sl
+from .labels import families_for
+from .real import CHANNEL_RATIO
+
+MODEL_NAME = "xgb_synthetic_v1"
+MODEL_PATH = ML_DIR / "models" / f"{MODEL_NAME}.joblib"
+MAX_CAPTURE_S = 1.0           # of the capture used for classification (longer for narrow signals, see below)
+MAX_SAMPLES = 20_000_000
+MAX_WINDOWS = 32              # signal_eval: no confident errors from 10 windows up; features cost ~10 ms each
+NOISE_LIKE_WIDEBAND = "Noise-like wideband"
+LO_GUARD_FRAC = 0.002          # of the sample rate, around the LO (as tayf.ml.real.check)
+
+
+@lru_cache(maxsize=2)
+def load_model(path: str = str(MODEL_PATH)):
+    """The frozen window-level model (fitted once on synthetic train; see signal_eval.frozen_models).
+    None if the file is missing - the app never trains on its own."""
+    p = Path(path)
+    if not p.exists():
+        return None
+    import joblib
+    m = joblib.load(p)
+    if hasattr(m, "est") and hasattr(m.est, "n_jobs"):
+        m.est.set_params(n_jobs=1)
+    return m
+
+
+def channel(x: np.ndarray, fs: float, offset_hz: float, fs_out: float, notch_offsets=(),
+            half_hz: float = sl.NOTCH_HALF_HZ, seed: int = 0) -> tuple[np.ndarray, float]:
+    """The signal's channel at ~fs_out with a flat floor to its edges (as real.flat_channel: an FFT
+    cut, no taper), fast: the capture is cut to an FFT-friendly length, the channel length is a
+    fast length >= SNIPPET_LEN, and receiver lines (notch_offsets, relative to the channel centre)
+    are replaced by noise in the same spectrum (sl.notch_lines, without a second FFT)."""
+    from scipy import fft as sfft
+    n = sfft.prev_fast_len(len(x))
+    m = sfft.next_fast_len(max(sl.SNIPPET_LEN, int(round(n * fs_out / fs))))
+    m = min(m, n)
+    X = sfft.fft(x[:n].astype(np.complex64), workers=-1)
+    k0 = int(round(offset_hz / fs * n))
+    Y = X[(k0 + np.arange(-(m // 2), m - m // 2)) % n]          # centred spectrum of the channel
+    df = fs / n
+    f = (np.arange(m) - m // 2) * df
+    rng = np.random.default_rng(seed)
+    for off in notch_offsets:
+        d = np.abs(f - off)
+        hit, ring = d <= half_hz, (d > half_hz) & (d <= 4 * half_hz)
+        if hit.any() and ring.any():
+            Y[hit] = np.sqrt(np.mean(np.abs(Y[ring]) ** 2)) * np.exp(2j * np.pi * rng.random(hit.sum()))
+    y = sfft.ifft(sfft.ifftshift(Y), workers=-1) * (m / n)
+    return y.astype(np.complex64), fs * m / n
+
+
+def _result(decision: str, basis: str, evidence: str, **kw) -> dict:
+    out = {"decision": decision, "basis": basis, "evidence": evidence, "model": None, "confidence": None,
+           "agreement": None, "runner_up": None, "runner_up_conf": None, "votes": {}, "n_windows": 0, "n_valid": 0,
+           "window_mode": None, "oversampling": None, "families": [], "ms": {}}
+    out.update(kw)
+    return out
+
+
+def classify_capture(x: np.ndarray, fs: float, fc: float, f_center_hz: float, obw_hz: float,
+                     signal_found: bool = True, noise_like: bool = False, profile: dict | None = None,
+                     model=None, raw_lo: bool = True, width_hz: float | None = None) -> dict:
+    """Modulation estimate for the signal at f_center_hz (absolute, Hz) with occupied bandwidth
+    obw_hz, from a capture x (complex, sample rate fs, centred on fc). raw_lo=False for captures
+    with no HackRF DC spike at fc (e.g. an already-channelized recording). width_hz = the width the
+    user selected: the measured OBW is capped at it (a receiver spur or a neighbour at the edge of
+    the analysed band inflates the 99 % OBW; the user's selection is what is to be classified)."""
+    t0 = time.perf_counter()
+    if not signal_found or not obw_hz or obw_hz <= 0:
+        return _result(sl.UNKNOWN, "no reliable signal found by the Inspector", "none")
+    if width_hz:
+        obw_hz = min(obw_hz, width_hz)
+    over = fs / obw_hz                                   # best channel ratio the capture allows
+    if over < sl.MIN_OVERSAMPLING:
+        if noise_like:
+            # the Inspector's noise-like check cannot tell OFDM from DSSS (802.11b): say only what it shows
+            fams = [f.name for f in families_for("OFDM", f_center_hz, obw_hz)]
+            return _result(NOISE_LIKE_WIDEBAND, f"rule: noise-like wideband signal (Inspector), {obw_hz / 1e6:.1f} MHz "
+                                                f"wide (OFDM or DSSS); too wide for the ML model at this sample rate "
+                                                f"({over:.1f}x)", "rule", oversampling=round(over, 2), families=fams)
+        return _result(sl.UNKNOWN, f"out of spec: the capture is only {over:.1f}x the signal width "
+                                   f"(the model needs >= {sl.MIN_OVERSAMPLING:.0f}x)", "none", oversampling=round(over, 2))
+    ratio = min(CHANNEL_RATIO, over)
+    half = ratio * obw_hz / 2
+    if raw_lo and abs(f_center_hz - fc) < half + LO_GUARD_FRAC * fs:
+        return _result(sl.UNKNOWN, "the signal's channel contains the LO (HackRF DC spike): tune "
+                                   f"{(half + LO_GUARD_FRAC * fs) / 1e3:.0f} kHz or more away and inspect again", "none",
+                       oversampling=round(ratio, 2))
+    model = model if model is not None else load_model()
+    if model is None:
+        return _result(sl.UNKNOWN, f"model file missing ({MODEL_PATH.name})", "none")
+    fs_out = ratio * obw_hz
+    # at least MAX_CAPTURE_S, longer for narrow signals (a window of a 3 kHz signal is ~0.3 s), at most
+    # what 32 windows need and MAX_SAMPLES
+    need_s = MAX_WINDOWS * sl.SNIPPET_LEN / fs_out
+    x = x[:int(min(MAX_SAMPLES, fs * max(MAX_CAPTURE_S, need_s)))]
+    lines = sl.receiver_lines(f_center_hz - fs_out / 2, f_center_hz + fs_out / 2, profile)
+    y, fsc = channel(x, fs, f_center_hz - fc, fs_out, [l - f_center_hz for l in lines])
+    t1 = time.perf_counter()
+    res, ms = sl.classify_channel(model, y, fsc, selection="burst", oversampling=fsc / obw_hz,
+                                  max_windows=MAX_WINDOWS)
+    mode = ms.pop("window_mode", None)
+    ms = {"channel_ms": round((t1 - t0) * 1e3, 1), **{k: round(v, 1) for k, v in ms.items()}}
+    d = res.as_dict()
+    fams = [f.name for f in families_for(d["decision"], f_center_hz, obw_hz)] if d["decision"] not in (sl.UNKNOWN, sl.NOISE) else []
+    return _result(d["decision"], d["basis"] if d["basis"] != "vote" else
+                   f"{d['n_valid']} of {d['n_windows']} windows voted, {100 * (d['agreement'] or 0):.0f} % agree",
+                   "rule" if d["decision"] == sl.NOISE else ("ml" if d["model_top"] else "none"),
+                   model=MODEL_NAME, confidence=d["confidence"], agreement=d["agreement"], runner_up=d["runner_up"],
+                   runner_up_conf=d["runner_up_conf"], votes=d["votes"], n_windows=d["n_windows"], n_valid=d["n_valid"],
+                   model_top=d["model_top"], window_mode=mode, oversampling=round(fsc / obw_hz, 2),
+                   lines_notched_hz=lines, families=fams, ms=ms)

@@ -79,6 +79,7 @@ class SessionManager:
         self._clear_tmp()
         # Detection (Phase 3): detector + tracker run on every displayed frame
         self.detect_on = True
+        self.classify_on = True                 # modulation estimate on every inspection (tayf.ml.classify)
         self.det_cfg = DetectorConfig()
         self.tracker = Tracker()
         self.closed_tracks: list[dict] = []     # summaries of finished tracks (also saved to the database)
@@ -321,6 +322,8 @@ class SessionManager:
                   "time": block.start_time.isoformat(), "settings": settings.to_dict(), "track": track,
                   "series_key": key, **(extra or {})})
         r.update({"observation_id": None, "saved": False, "history": None, "iq_path": None})
+        r["modulation"] = (self._classify(a, x, block, ins, bw_hz) if (ins.signal_found and self.classify_on)
+                           else None)
         entry = {"r": r, "iq": None, "health": self.health if a.mode == "live" else None,
                  "session": a.id, "origin": self._origin(a)}
         if ins.signal_found:
@@ -336,6 +339,22 @@ class SessionManager:
         if save and ins.signal_found:                    # API option: keep it right away
             r.update(self.save_inspection(key))
         return r
+
+    def _classify(self, a: ActiveSession, x, block: IQBlock, ins, width_hz: float) -> dict:
+        """Modulation estimate (tayf.ml.classify) for an inspected signal; never breaks the inspection."""
+        from ..ml.classify import classify_capture
+        if self._profile is None:
+            self._profile = load_profile(self.profile_dir) or {}
+        # a DC spike sits at the centre only in raw ADC samples (live, or raw recordings); saved
+        # captures are already channelized (cf32) around the signal
+        try:
+            rec = a.source.recording if getattr(a.source, "kind", None) == "recording" else None
+            raw = rec is None or rec.datatype in ("ci8", "cu8", "ci16_le")
+            return classify_capture(x, block.sample_rate_hz, block.center_freq_hz, ins.f_center_hz, ins.obw_hz,
+                                    signal_found=True, noise_like=bool(ins.noise_like), profile=self._profile,
+                                    raw_lo=raw, width_hz=width_hz)
+        except Exception as e:                       # a classifier failure must not lose the measurement
+            return {"decision": "Unknown", "basis": f"classifier error: {e}", "evidence": "none"}
 
     @staticmethod
     def _write_iq(base, ins, start_time, mode: str):
@@ -357,6 +376,7 @@ class SessionManager:
                         "activity": None if not r["signal_found"] else ("continuous" if r["bursts"]["continuous"] else
                                     f"{r['bursts']['count']} {r['bursts'].get('unit', 'pulse')}s"),
                         "hint": r["hints"][0]["value"] if r["hints"] else None, "saved": r.get("saved", False),
+                        "modulation": (r.get("modulation") or {}).get("decision"),
                         "observation_id": r.get("observation_id"),
                         "status": (r.get("history") or {}).get("status"), "trigger": bool(r.get("trigger"))})
         return out
