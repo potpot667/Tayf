@@ -12,6 +12,12 @@ Order of evidence (strongest first):
      soft vote over the valid windows, Unknown below 0.6 confidence / 0.6 agreement
      (tayf.ml.signal_level; evaluation: tayf.ml.signal_eval, reports in data/ml/signal_eval_v2_burst).
 Signal families are added as HYPOTHESES only (labels.families_for).
+
+Every result carries a `status` the dashboard switches on (it never re-derives the decision):
+  identified  - the ML vote gave a class;            unknown     - the ML ran but is not sure enough;
+  rule        - the noise-like wideband rule;        no_signal   - no usable signal (Inspector or windows);
+  refused     - out of spec / LO in the channel;     unavailable - no model file;
+  error / off - set by the session manager (classifier failed / switched off).
 """
 from __future__ import annotations
 
@@ -74,10 +80,14 @@ def channel(x: np.ndarray, fs: float, offset_hz: float, fs_out: float, notch_off
     return y.astype(np.complex64), fs * m / n
 
 
-def _result(decision: str, basis: str, evidence: str, **kw) -> dict:
-    out = {"decision": decision, "basis": basis, "evidence": evidence, "model": None, "confidence": None,
-           "agreement": None, "runner_up": None, "runner_up_conf": None, "votes": {}, "n_windows": 0, "n_valid": 0,
-           "window_mode": None, "oversampling": None, "families": [], "ms": {}}
+STATUSES = ("identified", "unknown", "rule", "no_signal", "refused", "unavailable", "error", "off")
+
+
+def _result(decision: str | None, basis: str, evidence: str, status: str, **kw) -> dict:
+    out = {"decision": decision, "status": status, "basis": basis, "evidence": evidence, "model": None,
+           "confidence": None, "agreement": None, "runner_up": None, "runner_up_conf": None, "votes": {},
+           "mean_proba": {}, "n_windows": 0, "n_valid": 0, "window_mode": None, "oversampling": None,
+           "families": [], "ms": {}}
     out.update(kw)
     return out
 
@@ -92,28 +102,30 @@ def classify_capture(x: np.ndarray, fs: float, fc: float, f_center_hz: float, ob
     the analysed band inflates the 99 % OBW; the user's selection is what is to be classified)."""
     t0 = time.perf_counter()
     if not signal_found or not obw_hz or obw_hz <= 0:
-        return _result(sl.UNKNOWN, "no reliable signal found by the Inspector", "none")
+        return _result(sl.UNKNOWN, "no reliable signal found by the Inspector", "none", "no_signal")
     if width_hz:
         obw_hz = min(obw_hz, width_hz)
     over = fs / obw_hz                                   # best channel ratio the capture allows
     if over < sl.MIN_OVERSAMPLING:
         if noise_like:
             # the Inspector's noise-like check cannot tell OFDM from DSSS (802.11b): say only what it shows
-            fams = [f.name for f in families_for("OFDM", f_center_hz, obw_hz)]
+            # the family registry names Wi-Fi by its OFDM PHY; the rule cannot tell OFDM from DSSS (802.11b)
+            fams = ["Wi-Fi (OFDM or DSSS)" if f.name == "Wi-Fi (OFDM)" else f.name
+                    for f in families_for("OFDM", f_center_hz, obw_hz)]
             return _result(NOISE_LIKE_WIDEBAND, f"rule: noise-like wideband signal (Inspector), {obw_hz / 1e6:.1f} MHz "
                                                 f"wide (OFDM or DSSS); too wide for the ML model at this sample rate "
-                                                f"({over:.1f}x)", "rule", oversampling=round(over, 2), families=fams)
+                                                f"({over:.1f}x)", "rule", "rule", oversampling=round(over, 2), families=fams)
         return _result(sl.UNKNOWN, f"out of spec: the capture is only {over:.1f}x the signal width "
-                                   f"(the model needs >= {sl.MIN_OVERSAMPLING:.0f}x)", "none", oversampling=round(over, 2))
+                                   f"(the model needs >= {sl.MIN_OVERSAMPLING:.0f}x)", "none", "refused", oversampling=round(over, 2))
     ratio = min(CHANNEL_RATIO, over)
     half = ratio * obw_hz / 2
     if raw_lo and abs(f_center_hz - fc) < half + LO_GUARD_FRAC * fs:
         return _result(sl.UNKNOWN, "the signal's channel contains the LO (HackRF DC spike): tune "
-                                   f"{(half + LO_GUARD_FRAC * fs) / 1e3:.0f} kHz or more away and inspect again", "none",
+                                   f"{(half + LO_GUARD_FRAC * fs) / 1e3:.0f} kHz or more away and inspect again", "none", "refused",
                        oversampling=round(ratio, 2))
     model = model if model is not None else load_model()
     if model is None:
-        return _result(sl.UNKNOWN, f"model file missing ({MODEL_PATH.name})", "none")
+        return _result(sl.UNKNOWN, f"model file missing ({MODEL_PATH.name})", "none", "unavailable")
     fs_out = ratio * obw_hz
     # at least MAX_CAPTURE_S, longer for narrow signals (a window of a 3 kHz signal is ~0.3 s), at most
     # what 32 windows need and MAX_SAMPLES
@@ -125,13 +137,20 @@ def classify_capture(x: np.ndarray, fs: float, fc: float, f_center_hz: float, ob
     res, ms = sl.classify_channel(model, y, fsc, selection="burst", oversampling=fsc / obw_hz,
                                   max_windows=MAX_WINDOWS)
     mode = ms.pop("window_mode", None)
-    ms = {"channel_ms": round((t1 - t0) * 1e3, 1), **{k: round(v, 1) for k, v in ms.items()}}
+    ms = {"channel_ms": round((t1 - t0) * 1e3, 1), **{k: round(v, 1) for k, v in ms.items()},
+          "all_ms": round((time.perf_counter() - t0) * 1e3, 1)}
     d = res.as_dict()
+    if d["decision"] == sl.NOISE or d["n_windows"] == 0:
+        status = "no_signal"         # the Inspector saw something, but no analysis window holds a usable signal
+    elif d["decision"] == sl.UNKNOWN:
+        status = "unknown"
+    else:
+        status = "identified"
     fams = [f.name for f in families_for(d["decision"], f_center_hz, obw_hz)] if d["decision"] not in (sl.UNKNOWN, sl.NOISE) else []
     return _result(d["decision"], d["basis"] if d["basis"] != "vote" else
-                   f"{d['n_valid']} of {d['n_windows']} windows voted, {100 * (d['agreement'] or 0):.0f} % agree",
-                   "rule" if d["decision"] == sl.NOISE else ("ml" if d["model_top"] else "none"),
-                   model=MODEL_NAME, confidence=d["confidence"], agreement=d["agreement"], runner_up=d["runner_up"],
+                   f"{d['n_valid']} of {d['n_windows']} windows voted, {int(100 * (d['agreement'] or 0))} % agree",
+                   "rule" if d["decision"] == sl.NOISE else ("ml" if d["model_top"] else "none"), status,
+                   model=MODEL_NAME, mean_proba={k: round(v, 4) for k, v in sorted(d["mean_proba"].items(), key=lambda kv: -kv[1])}, confidence=d["confidence"], agreement=d["agreement"], runner_up=d["runner_up"],
                    runner_up_conf=d["runner_up_conf"], votes=d["votes"], n_windows=d["n_windows"], n_valid=d["n_valid"],
                    model_top=d["model_top"], window_mode=mode, oversampling=round(fsc / obw_hz, 2),
                    lines_notched_hz=lines, families=fams, ms=ms)

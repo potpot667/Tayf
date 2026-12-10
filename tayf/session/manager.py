@@ -80,6 +80,9 @@ class SessionManager:
         # Detection (Phase 3): detector + tracker run on every displayed frame
         self.detect_on = True
         self.classify_on = True                 # modulation estimate on every inspection (tayf.ml.classify)
+        # load the frozen model in the background now: loading it takes ~3 s, which would otherwise
+        # land on the first inspection
+        threading.Thread(target=self._warm_classifier, name="classifier-warmup", daemon=True).start()
         self.det_cfg = DetectorConfig()
         self.tracker = Tracker()
         self.closed_tracks: list[dict] = []     # summaries of finished tracks (also saved to the database)
@@ -322,8 +325,7 @@ class SessionManager:
                   "time": block.start_time.isoformat(), "settings": settings.to_dict(), "track": track,
                   "series_key": key, **(extra or {})})
         r.update({"observation_id": None, "saved": False, "history": None, "iq_path": None})
-        r["modulation"] = (self._classify(a, x, block, ins, bw_hz) if (ins.signal_found and self.classify_on)
-                           else None)
+        r["modulation"] = self._classify(a, x, block, ins, bw_hz)
         entry = {"r": r, "iq": None, "health": self.health if a.mode == "live" else None,
                  "session": a.id, "origin": self._origin(a)}
         if ins.signal_found:
@@ -340,21 +342,36 @@ class SessionManager:
             r.update(self.save_inspection(key))
         return r
 
+    @staticmethod
+    def _warm_classifier() -> None:
+        try:
+            from ..ml.classify import load_model
+            load_model()
+        except Exception:                            # a missing / broken model shows up at inspection time
+            pass
+
     def _classify(self, a: ActiveSession, x, block: IQBlock, ins, width_hz: float) -> dict:
         """Modulation estimate (tayf.ml.classify) for an inspected signal; never breaks the inspection."""
-        from ..ml.classify import classify_capture
-        if self._profile is None:
-            self._profile = load_profile(self.profile_dir) or {}
+        def bare(decision, basis, status):           # same keys as tayf.ml.classify results
+            return {"decision": decision, "status": status, "basis": basis, "evidence": "none", "votes": {},
+                    "mean_proba": {}, "families": [], "n_windows": 0, "n_valid": 0, "ms": {}}
+        if not self.classify_on:
+            return bare(None, "modulation estimate switched off", "off")
+        if not ins.signal_found:
+            return bare(None, "no reliable signal found by the Inspector", "no_signal")
         # a DC spike sits at the centre only in raw ADC samples (live, or raw recordings); saved
         # captures are already channelized (cf32) around the signal
         try:
+            from ..ml.classify import classify_capture
+            if self._profile is None:
+                self._profile = load_profile(self.profile_dir) or {}
             rec = a.source.recording if getattr(a.source, "kind", None) == "recording" else None
             raw = rec is None or rec.datatype in ("ci8", "cu8", "ci16_le")
             return classify_capture(x, block.sample_rate_hz, block.center_freq_hz, ins.f_center_hz, ins.obw_hz,
                                     signal_found=True, noise_like=bool(ins.noise_like), profile=self._profile,
                                     raw_lo=raw, width_hz=width_hz)
         except Exception as e:                       # a classifier failure must not lose the measurement
-            return {"decision": "Unknown", "basis": f"classifier error: {e}", "evidence": "none"}
+            return bare("Unknown", f"classifier error: {e}", "error")
 
     @staticmethod
     def _write_iq(base, ins, start_time, mode: str):
@@ -377,6 +394,7 @@ class SessionManager:
                                     f"{r['bursts']['count']} {r['bursts'].get('unit', 'pulse')}s"),
                         "hint": r["hints"][0]["value"] if r["hints"] else None, "saved": r.get("saved", False),
                         "modulation": (r.get("modulation") or {}).get("decision"),
+                        "modulation_status": (r.get("modulation") or {}).get("status"),
                         "observation_id": r.get("observation_id"),
                         "status": (r.get("history") or {}).get("status"), "trigger": bool(r.get("trigger"))})
         return out

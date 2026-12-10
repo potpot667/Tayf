@@ -242,9 +242,9 @@ def aggregate(proba: np.ndarray, classes, valid: np.ndarray, min_valid: int = MI
     if nv < min_valid:
         res.basis = f"too few valid windows ({nv} < {min_valid})"
     elif mean[top] < unknown_conf:
-        res.basis = f"low confidence ({mean[top]:.2f} < {unknown_conf})"
+        res.basis = f"low confidence ({mean[top]:.3f} < {unknown_conf})"
     elif agree < min_agreement:
-        res.basis = f"windows disagree (agreement {agree:.2f} < {min_agreement})"
+        res.basis = f"windows disagree (agreement {agree:.3f} < {min_agreement})"
     else:
         res.decision = str(classes[top])
     return res

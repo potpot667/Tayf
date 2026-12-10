@@ -1203,13 +1203,67 @@ function showInspection(r) {
   $("insp-metrics").innerHTML = m.map(([k, v, tip]) => `<div data-tip="${esc(tip)}"><span>${k}</span><b>${esc(v)}</b></div>`).join("");
   // Hints: interpretations that can be wrong, each with what it rests on
   $("insp-hints").innerHTML = !found ? "" : (r.width_warning || r.span_warning) ? [r.span_warning, r.width_warning].filter(Boolean).map((w) => `<div class="alert-chip wrap">${esc(w)}</div>`).join("") : r.hints.length
-    ? r.hints.map((h) => `<span class="hint" data-tip="A hint, not a measurement: the classifier (Phase 4) decides the modulation."><span class="tag">hint</span><b>${esc(h.name)}: ${esc(h.value)}</b><span class="basis">${esc(h.basis)}</span></span>`).join("")
+    ? r.hints.map((h) => `<span class="hint" data-tip="A rule-based hint, not a measurement. The Modulation estimate above is what the classifier says."><span class="tag">hint</span><b>${esc(h.name)}: ${esc(h.value)}</b><span class="basis">${esc(h.basis)}</span></span>`).join("")
     : '<span class="muted">No modulation hint (no symbol-rate line, no clear keying pattern).</span>';
   $("insp-notes").textContent = r.notes.join(" ");
+  showModulation(r);
   showHistory(r);
   S.tz = { key: r.series_key, full: r.views.time.full_ms, t0: 0, t1: r.views.time.full_ms, req: 0 };
   S.lastTime = r.views.time;
   drawInspPlots();
+}
+// Modulation estimate: shows the backend's result as is (tayf.ml.classify; the frontend never decides).
+const MOD_STATUS = {
+  identified: ["ML estimate", "Frozen XGBoost model, soft vote over burst-aligned 4096-sample windows of the signal's channel."],
+  unknown: ["Unknown", "The model ran but is not sure enough (score < 0.6, windows disagree, or < 3 valid windows): no class is claimed."],
+  rule: ["rule", "Not the ML model: the Inspector's noise-like check (flat spectrum, noise-like envelope). It cannot tell OFDM from DSSS, so neither is claimed."],
+  no_signal: ["no signal", "No usable signal to classify."],
+  refused: ["refused", "Not classified on purpose: for this input the model's answer would not mean anything (outside what it was trained for, or the LO's DC spike inside the channel)."],
+  unavailable: ["unavailable", "The classifier could not run."],
+  error: ["failed", "The classifier failed; the measurements are unaffected."],
+  off: ["off", "The modulation estimate is switched off."],
+};
+function showModulation(r) {
+  const el = $("insp-mod"), m = r.modulation;
+  if (!m) { el.className = "insp-mod off"; el.innerHTML = '<span class="muted">No modulation estimate for this inspection.</span>'; return; }
+  const st = m.status || "unknown", [tag, tagTip] = MOD_STATUS[st] || [st, ""];
+  const pct = (v) => v == null ? "–" : `${Math.floor(100 * v)} %`;
+  const score = (v) => v == null ? "–" : (Math.floor(100 * v) / 100).toFixed(2);   // floor: 0.597 never reads as 0.60
+  const title = {
+    identified: m.decision, rule: m.decision, unknown: "Unknown",
+    no_signal: r.signal_found ? "No usable signal in the analysis windows" : "No usable signal",
+    refused: "Not classified", unavailable: "Classifier unavailable", error: "Classification failed", off: "Estimate off",
+  }[st] || m.decision || "–";
+  let h = `<div class="mod-head"><span class="mod-class">${esc(title)}</span><span class="mod-tag" data-tip="${esc(tagTip)}">${esc(tag)}</span></div>`;
+  if (m.n_windows > 0 && m.model_top) {
+    h += `<div class="mod-nums">
+      <div data-tip="Mean probability the model gives its top class over the valid windows. The model's own estimate, not a verified accuracy; Unknown below 0.6."><span>Model score (est.)</span><b>${score(m.confidence)}</b></div>
+      <div data-tip="Share of the valid windows whose own top class is the vote's class (Unknown below 60 %)."><span>Window agreement</span><b>${pct(m.agreement)}</b></div>
+      <div data-tip="Valid windows (the signal stands >= 6 dB over the noise in them) of the 4096-sample windows analysed; at least 3 are needed."><span>Valid windows</span><b>${m.n_valid} of ${m.n_windows}</b></div>
+    </div>`;
+    if (st === "unknown") h += `<div class="mod-why">Model's best guess, not claimed: ${esc(m.model_top)} ${score(m.confidence)}</div>`;
+  }
+  if (st === "identified" && (r.width_warning || r.span_warning))
+    h += `<div class="mod-why warn">Only part of the signal was analysed (see the warning below): treat this estimate with caution.</div>`;
+  if (st === "rule") h += `<div class="mod-why">Wideband and noise-like: OFDM or DSSS, not verified as either.</div>`;
+  for (const f of m.families || []) h += `<div class="fam"><span class="mod-tag" data-tip="A guess from the modulation, band and width, not a decoded identity.">hypothesis</span><span>${esc(f)}</span></div>`;
+  if (m.basis) h += `<div class="mod-why">${esc(m.basis)}</div>`;
+  const votes = Object.entries(m.votes || {}), tech = [];
+  if (m.model) tech.push(["Model", m.model]);
+  if (m.runner_up) tech.push(["Runner-up", `${m.runner_up} ${score(m.runner_up_conf)}`]);
+  if (m.window_mode) tech.push(["Windows", m.window_mode === "burst" ? "burst-aligned" : "even grid (continuous signal)"]);
+  if (m.oversampling) tech.push(["Channel / signal width", `${m.oversampling}×`]);
+  if (m.lines_notched_hz?.length) tech.push(["Receiver lines removed", m.lines_notched_hz.map((f) => fmtHz(f, 4)).join(", ")]);
+  const ms = m.ms || {};
+  if (ms.all_ms != null) tech.push(["Time", `${(ms.all_ms / 1000).toFixed(2)} s (channel ${Math.round(ms.channel_ms)} ms, windows ${Math.round(ms.select_ms)} ms, features ${Math.round(ms.features_ms)} ms, model ${Math.round(ms.model_ms)} ms)`]);
+  if (votes.length || tech.length) {
+    h += `<details class="fold"><summary>Technical details</summary>`;
+    if (votes.length) h += `<div class="muted small">Window votes (share of valid windows · mean probability)</div><div class="votes">` +
+      votes.map(([c, v]) => `<div class="vote"><span>${esc(c)}</span><i style="width:${Math.max(2, 100 * v)}%"></i><span>${pct(v)} · ${score(m.mean_proba?.[c] ?? 0)}</span></div>`).join("") + "</div>";
+    h += `<div class="tech">${tech.map(([k, v]) => `<span>${esc(k)}</span><b>${esc(v)}</b>`).join("")}</div></details>`;
+  }
+  el.className = `insp-mod ${st}`;
+  el.innerHTML = h;
 }
 // The plots of the open inspection, at their current size (also after expanding one)
 function drawInspPlots() {
@@ -1234,6 +1288,7 @@ function rawScatter(cv, sc) {
   const mags = sc.i.map((v, k) => Math.hypot(v, sc.q[k])).sort((a, b) => a - b);
   const lim = (mags[Math.floor(0.99 * (mags.length - 1))] || 1e-9) * 1.15;
   const s = Math.min(cv.width, cv.height) / 2 - 14 * r, cx = cv.width / 2, cy = cv.height / 2 - 4 * r, k = s / lim;
+  if (s <= 0) return;                          // canvas not laid out (window closed while drawing)
   ctx.strokeStyle = "#262c35"; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(cx - s, cy); ctx.lineTo(cx + s, cy); ctx.moveTo(cx, cy - s); ctx.lineTo(cx, cy + s); ctx.stroke();
   ctx.beginPath(); ctx.arc(cx, cy, s / 1.15, 0, 2 * Math.PI); ctx.stroke();
@@ -2127,7 +2182,7 @@ async function loadSessionList() {
       <span class="st${x.saved ? " saved" : ""}">${x.saved ? "&#10003;" : x.found ? "&#9734;" : "–"}</span>
       <span class="f">${fmtHz(x.f_hz, 4)}${x.trigger ? " ⏱" : ""}</span>
       <span class="muted">${new Date(x.time).toLocaleTimeString([], { hour12: false })}</span>
-      <span class="sub">${x.found ? [x.obw_hz && fmtHz(x.obw_hz, 1), x.activity, x.hint, x.status && (x.saved ? x.status : x.status + "?")].filter(Boolean).map(esc).join(" · ") : "no signal"}</span>
+      <span class="sub">${x.found ? [x.obw_hz && fmtHz(x.obw_hz, 1), x.activity, ["identified", "rule"].includes(x.modulation_status) ? x.modulation : x.modulation_status === "unknown" ? "Unknown" : x.hint, x.status && (x.saved ? x.status : x.status + "?")].filter(Boolean).map(esc).join(" · ") : "no signal"}</span>
     </div>`).join("") : '<div class="empty">No inspections yet.</div>';
 }
 $("sess-list").onclick = async (e) => {

@@ -467,3 +467,30 @@ input.num.tiny { width: 52px; padding: 1px 4px; }
 .hist-preview { color: var(--muted); font-weight: 400; font-size: 11px; }
 .mode-pill.sim { color: #c4a7ff; background: rgba(167, 139, 250, 0.12); border-color: rgba(167, 139, 250, 0.6); }
 .arm-count { margin-top: 4px; padding: 4px 6px; border-radius: 6px; background: rgba(255, 138, 92, 0.12); }
+
+/* Modulation estimate (Phase 4 classifier) in the inspection window */
+.insp-mod { font-size: 12px; display: flex; flex-direction: column; gap: 5px; }
+.insp-mod .mod-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.insp-mod .mod-class { font-size: 18px; font-weight: 700; }
+.insp-mod .mod-tag { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; border: 1px solid; border-radius: 3px; padding: 0 4px; }
+.insp-mod.identified .mod-class { color: var(--trace); }
+.insp-mod.identified .mod-tag { color: var(--trace); border-color: #7fe0a055; }
+.insp-mod.rule .mod-class, .insp-mod.unknown .mod-class { color: var(--truth-line); }
+.insp-mod.rule .mod-tag, .insp-mod.unknown .mod-tag { color: var(--truth-line); border-color: #ffc44d55; }
+.insp-mod.no_signal .mod-class, .insp-mod.refused .mod-class, .insp-mod.off .mod-class { color: var(--muted); font-size: 15px; }
+.insp-mod.no_signal .mod-tag, .insp-mod.refused .mod-tag, .insp-mod.off .mod-tag, .insp-mod.unavailable .mod-tag { color: var(--muted); border-color: var(--border); }
+.insp-mod.error .mod-class, .insp-mod.unavailable .mod-class { color: var(--warn); font-size: 15px; }
+.insp-mod.error .mod-tag { color: var(--warn); border-color: #ff8a5c55; }
+.insp-mod .mod-nums { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 4px 10px; }
+.insp-mod .mod-nums div { display: flex; flex-direction: column; }
+.insp-mod .mod-nums span { color: var(--muted); font-size: 11px; }
+.insp-mod .mod-nums b { font-variant-numeric: tabular-nums; }
+.insp-mod .mod-why { color: var(--muted); }
+.insp-mod .fam { display: inline-flex; gap: 6px; align-items: baseline; }
+.insp-mod .fam .mod-tag { color: #ffc44d; border-color: #ffc44d55; }
+.insp-mod .votes { display: flex; flex-direction: column; gap: 2px; margin: 4px 0; }
+.insp-mod .vote { display: grid; grid-template-columns: 70px 1fr 64px; gap: 6px; align-items: center; font-variant-numeric: tabular-nums; }
+.insp-mod .vote i { display: block; height: 7px; border-radius: 2px; background: var(--accent); opacity: .75; }
+.insp-mod .tech { display: grid; grid-template-columns: auto 1fr; gap: 1px 10px; color: var(--muted); }
+.insp-mod .tech b { color: var(--text); font-weight: 500; }
+.insp-mod .mod-why.warn { color: var(--warn); }

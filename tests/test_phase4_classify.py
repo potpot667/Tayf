@@ -28,15 +28,17 @@ def _noise(n, seed=0):
 def test_refusals_and_rule_need_no_model():
     x = _noise(2_000_000)
     r = cl.classify_capture(x, 2e6, 100e6, 100e6, 50e3, signal_found=False, model=_Unsure())
-    assert r["decision"] == "Unknown" and "no reliable signal" in r["basis"]
+    assert r["decision"] == "Unknown" and "no reliable signal" in r["basis"] and r["status"] == "no_signal"
     r = cl.classify_capture(x, 2e6, 100e6, 100.05e6, 50e3, model=_Unsure())          # 50 kHz from the LO
-    assert r["decision"] == "Unknown" and "LO" in r["basis"]
+    assert r["decision"] == "Unknown" and "LO" in r["basis"] and r["status"] == "refused"
     r = cl.classify_capture(x, 2e6, 100e6, 100.05e6, 50e3, model=_Unsure(), raw_lo=False)  # channelized file: no spike
-    assert "LO" not in r["basis"]
+    assert "LO" not in r["basis"] and r["status"] == "no_signal"          # pure noise: no valid window
     r = cl.classify_capture(x, 20e6, 2442e6, 2442e6, 16.5e6, noise_like=True, model=_Unsure())
-    assert r["decision"] == cl.NOISE_LIKE_WIDEBAND and r["evidence"] == "rule" and "Wi-Fi (OFDM)" in r["families"]
+    assert r["decision"] == cl.NOISE_LIKE_WIDEBAND and r["evidence"] == "rule" and r["families"] == ["Wi-Fi (OFDM or DSSS)"]
+    assert r["status"] == "rule"
     r = cl.classify_capture(x, 20e6, 2442e6, 2442e6, 16.5e6, noise_like=False, model=_Unsure())
-    assert r["decision"] == "Unknown" and "out of spec" in r["basis"]
+    assert r["decision"] == "Unknown" and "out of spec" in r["basis"] and r["status"] == "refused"
+    assert set(r) >= {"confidence", "agreement", "votes", "mean_proba", "n_valid", "n_windows", "families", "ms"}
 
 
 def test_width_cap_uses_the_selected_width():
@@ -77,8 +79,31 @@ def test_estimate_on_an_inspection_through_the_session(tmp_path):
             mod = r["modulation"]
             assert mod is not None and mod["decision"] in (want, "Unknown"), mod      # never a wrong class
             assert mod["n_windows"] >= 1 and mod["model"] == cl.MODEL_NAME
-        assert ook["modulation"]["decision"] == "OOK"
+        assert ook["modulation"]["decision"] == "OOK" and ook["modulation"]["status"] == "identified"
+        assert ook["modulation"]["ms"]["all_ms"] > 0 and abs(sum(ook["modulation"]["votes"].values()) - 1) < 1e-6
         assert ook["modulation"]["families"] == []          # 100.65 MHz is no key-fob band: no family hypothesis
         listed = c.get("/api/session/inspections").json()
-        assert any(i.get("modulation") == "OOK" for i in listed)
+        assert any(i.get("modulation") == "OOK" and i.get("modulation_status") == "identified" for i in listed)
+        # reopening an inspection shows the stored estimate: the classifier does not run again
+        calls = []
+        orig = cl.classify_capture
+        cl.classify_capture = lambda *a, **k: calls.append(1) or orig(*a, **k)
+        try:
+            again = c.get(f"/api/session/inspections/{ook['series_key']}").json()
+            assert again["modulation"] == ook["modulation"] and calls == []
+            # a classifier failure never loses the measurements
+            cl.classify_capture = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+            bad = c.post("/api/session/inspect", json={"f_hz": 100.65e6, "bw_hz": 20e3, "seconds": 1.0}).json()
+            assert bad["signal_found"] and bad["obw_hz"] > 0
+            assert bad["modulation"]["status"] == "error" and "boom" in bad["modulation"]["basis"]
+        finally:
+            cl.classify_capture = orig
+        # switched off / nothing there
+        m.classify_on = False
+        off = c.post("/api/session/inspect", json={"f_hz": 100.65e6, "bw_hz": 20e3, "seconds": 1.0}).json()
+        assert off["modulation"]["status"] == "off" and off["signal_found"]
+        m.classify_on = True
+        empty = c.post("/api/session/inspect", json={"f_hz": 100.30e6, "bw_hz": 20e3, "seconds": 0.5}).json()
+        if not empty["signal_found"]:
+            assert empty["modulation"]["status"] == "no_signal"
         c.delete("/api/session")
