@@ -62,6 +62,33 @@ register(ModClass("OFDM", "multicarrier", "Orthogonal frequency-division multipl
 #   "OQPSK-HS"                   (802.15.4 / Zigbee / Thread: offset QPSK with half-sine pulses)
 
 
+# MODULATION FAMILIES: classes that differ only in a parameter (order, pulse shape, deviation). When the
+# windows split their votes between siblings, or a signal is a relative the model never saw, the family is
+# the answer that is still right ("FSK family" for GMSK the model calls GFSK). Not to be confused with
+# SIGNAL FAMILIES below (what system it is: BLE, Wi-Fi, ...), which stay hypotheses.
+MOD_FAMILIES: dict[str, tuple[str, ...]] = {
+    "AM": ("AM",),
+    "FM": ("WBFM", "NBFM"),
+    "FSK": ("2FSK", "GFSK", "GMSK"),
+    "OOK": ("OOK",),
+    "PSK/QAM": ("BPSK", "QPSK", "16QAM"),
+    "OFDM": ("OFDM",),
+    "Noise": ("Noise",),
+}
+
+
+def mod_family(modulation: str) -> str | None:
+    """The modulation family of a class (None for Unknown / unregistered names)."""
+    for fam, members in MOD_FAMILIES.items():
+        if modulation in members:
+            return fam
+    return None
+
+
+def family_label(fam: str) -> str:
+    return f"{fam} family"
+
+
 @dataclass(frozen=True)
 class SignalFamily:
     name: str

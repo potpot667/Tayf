@@ -345,8 +345,10 @@ class SessionManager:
     @staticmethod
     def _warm_classifier() -> None:
         try:
-            from ..ml.classify import load_model
+            from ..ml import ood
+            from ..ml.classify import MODEL_NAME, load_model
             load_model()
+            ood.load(MODEL_NAME)
         except Exception:                            # a missing / broken model shows up at inspection time
             pass
 
@@ -354,7 +356,8 @@ class SessionManager:
         """Modulation estimate (tayf.ml.classify) for an inspected signal; never breaks the inspection."""
         def bare(decision, basis, status):           # same keys as tayf.ml.classify results
             return {"decision": decision, "status": status, "basis": basis, "evidence": "none", "votes": {},
-                    "mean_proba": {}, "families": [], "n_windows": 0, "n_valid": 0, "ms": {}}
+                    "mean_proba": {}, "families": [], "n_windows": 0, "n_valid": 0, "level": None, "mod_family": None,
+                    "family_conf": None, "family_agreement": None, "ood": None, "ms": {}}
         if not self.classify_on:
             return bare(None, "modulation estimate switched off", "off")
         if not ins.signal_found:

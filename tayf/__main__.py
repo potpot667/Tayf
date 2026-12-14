@@ -48,6 +48,14 @@ def main() -> None:
     lb.add_argument("--t0", type=float, default=0.0); lb.add_argument("--t1", type=float)
     lb.add_argument("--unverified", action="store_true", help="label not proven by a controlled source")
 
+    ev = sub.add_parser("ml-inspector-eval", help="Evaluate the Inspector's modulation estimate (real + synthetic) -> data/ml/inspector_eval/<name>")
+    ev.add_argument("--name", default="baseline")
+    ev.add_argument("--no-real", action="store_true", help="Synthetic sets only (fast)")
+    ev.add_argument("--compare", nargs=2, metavar=("A", "B"), help="Print two earlier runs side by side instead")
+    ev.add_argument("--no-guard", action="store_true", help="Without the distance check + family level (step 3)")
+
+    sub.add_parser("ml-ood-fit", help="Fit the distance check (OOD guard) of the frozen model from synthetic train")
+
     og = sub.add_parser("data-organize", help="Move old flat-layout files into data/sessions/... (dry run unless --apply)")
     og.add_argument("--apply", action="store_true")
 
@@ -97,6 +105,20 @@ def main() -> None:
         print(f"{ann['core:label']} ({ann['tayf:condition']}) in {a.session}: quality {ann['tayf:quality']}")
         for r in ann["tayf:quality_reasons"]:
             print("  -", r)
+    elif a.cmd == "ml-inspector-eval":
+        from .ml import inspector_eval as ie
+        if a.compare:
+            print(ie.compare(*a.compare))
+        else:
+            if a.no_guard:
+                from .ml import classify
+                classify.USE_GUARD = False
+            ie.run(a.name, real=not a.no_real, guard=not a.no_guard)
+    elif a.cmd == "ml-ood-fit":
+        from .ml import ood
+        from .ml.classify import MODEL_NAME, load_model
+        g = ood.build(MODEL_NAME, list(map(str, load_model().classes_)))
+        print(f"{ood.path_for(MODEL_NAME)}: thresholds", {c: round(float(t), 2) for c, t in zip(g.classes, g.thr)})
     elif a.cmd == "data-organize":
         from .store.organize import apply as do_apply, plan
         steps = plan(DATA_DIR)

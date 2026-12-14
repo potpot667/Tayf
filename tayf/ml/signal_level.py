@@ -212,6 +212,11 @@ class SignalResult:
     mean_proba: dict = field(default_factory=dict)  # class -> mean probability
     n_windows: int = 0
     n_valid: int = 0
+    level: str | None = None           # "class" or "family" when an answer is given
+    family: str | None = None          # modulation family of model_top (labels.MOD_FAMILIES)
+    family_conf: float | None = None   # summed mean probability of the family's classes
+    family_agreement: float | None = None
+    ood: dict | None = None            # distance check of the named class (tayf.ml.ood), None = not made
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -247,6 +252,7 @@ def aggregate(proba: np.ndarray, classes, valid: np.ndarray, min_valid: int = MI
         res.basis = f"windows disagree (agreement {agree:.3f} < {min_agreement})"
     else:
         res.decision = str(classes[top])
+        res.level = "class"
     return res
 
 
@@ -260,10 +266,9 @@ def select_windows(y: np.ndarray, fs: float, selection: str = "burst", max_windo
 
 def classify_channel(model, y: np.ndarray, fs: float, features: list[str] | None = None,
                      max_windows: int = MAX_WINDOWS, selection: str = "burst",
-                     oversampling: float | None = None) -> tuple[SignalResult, dict]:
+                     oversampling: float | None = None, ood=None, guarded: bool = True) -> tuple[SignalResult, dict]:
     """End to end on a signal's channel I/Q (flat channel at ~4x OBW): windows -> features ->
     model -> vote. Returns (result, timings in ms)."""
-    cols = [FEATURE_NAMES.index(f) for f in (features or CLASSIFIER_FEATURES)]
     if oversampling is not None and oversampling < MIN_OVERSAMPLING:
         return SignalResult(UNKNOWN, f"out of spec: channel only {oversampling:.1f}x the signal width "
                                      f"(the model needs >= {MIN_OVERSAMPLING}x)", None, None, None, None, None), {}
@@ -272,10 +277,77 @@ def classify_channel(model, y: np.ndarray, fs: float, features: list[str] | None
     t1 = time.perf_counter()
     F = window_features(w, fs)
     t2 = time.perf_counter()
+    res = decide(model, F, features, ood, guarded)
+    t3 = time.perf_counter()
+    return res, {"window_mode": info["mode"], "select_ms": (t1 - t0) * 1e3, "features_ms": (t2 - t1) * 1e3,
+                 "model_ms": (t3 - t2) * 1e3, "total_ms": (t3 - t0) * 1e3}
+
+
+def status_of(r: SignalResult) -> str:
+    """Outcome type of a signal-level result: no_signal (no whole window, or no valid window: the
+    Noise rule), identified (a class, the model's Noise class included), family (a modulation
+    family, not one class), or unknown."""
+    if r.n_windows == 0 or r.n_valid == 0:
+        return "no_signal"
+    if r.decision == UNKNOWN:
+        return "unknown"
+    return "family" if r.level == "family" else "identified"
+
+
+def guard(res: SignalResult, Fv: np.ndarray, ood=None, min_conf: float = UNKNOWN_CONF,
+          min_agreement: float = MIN_AGREEMENT) -> SignalResult:
+    """Fixed-order checks after the vote (refined roadmap, step 3):
+      1. a named class must be like its training examples (ood.check on the valid windows Fv);
+         otherwise it is vetoed -> Unknown;
+      2. no class (vote too weak, windows split, or vetoed): the modulation FAMILY of the vote's top
+         class answers if the family's summed score >= min_conf, the share of windows voting for one
+         of its classes >= min_agreement, the family has more than one class (else it would just
+         repeat the class), and at least one of its classes passes the distance check.
+    No scores are blended: each step can only keep or withdraw an answer."""
+    from .labels import MOD_FAMILIES, family_label, mod_family
+    if res.model_top is None or res.n_valid < MIN_VALID:
+        return res
+    if res.decision != UNKNOWN and res.decision != NOISE and ood is not None:
+        res.ood = ood.check(Fv, res.decision)
+        if not res.ood["ok"]:
+            res.basis = (f"unlike the trained {res.decision} examples: not clearly nearer them than another "
+                         f"class (relative distance {res.ood['distance']:.2f} > {res.ood['threshold']:.2f})")
+            res.decision, res.level = UNKNOWN, None
+    elif res.decision == UNKNOWN and ood is not None and res.model_top != NOISE:
+        res.ood = ood.check(Fv, res.model_top)          # shown with the Unknown, for the reader
+    fam = mod_family(res.model_top)
+    if fam is None:
+        return res
+    members = [c for c in MOD_FAMILIES[fam] if c in res.mean_proba]
+    res.family = fam
+    res.family_conf = float(sum(res.mean_proba[c] for c in members))
+    res.family_agreement = float(sum(res.votes.get(c, 0.0) for c in members))
+    if res.decision != UNKNOWN or len(MOD_FAMILIES[fam]) < 2:
+        return res
+    if res.family_conf < min_conf or res.family_agreement < min_agreement:
+        return res
+    if ood is not None:
+        checks = [ood.check(Fv, c, exclude=members) for c in members]
+        ok = [c for c in checks if c["ok"]]
+        if not ok:
+            res.basis += f"; {family_label(fam)} too: unlike its trained examples"
+            return res
+        res.ood = min(ok, key=lambda c: c["distance"] / c["threshold"] if c["checked"] else 0)
+    why = res.basis
+    res.decision, res.level = family_label(fam), "family"
+    res.basis = (f"{family_label(fam)}: its classes together score {np.floor(100 * res.family_conf) / 100:.2f}, "
+                 f"{int(100 * res.family_agreement)} % of windows vote for one of them (no single class: {why})")
+    return res
+
+
+def decide(model, F: np.ndarray, features: list[str] | None = None, ood=None, guarded: bool = True) -> SignalResult:
+    """The signal-level decision from the windows' feature rows F (columns = FEATURE_NAMES):
+    valid-window filter -> model -> vote -> guard (distance check, family level). The one decision
+    path shared by the Inspector (classify_channel) and the evaluation harness (tayf.ml.inspector_eval).
+    guarded=False: the vote alone (the step-1 baseline: no distance check, no family level)."""
+    cols = [FEATURE_NAMES.index(f) for f in (features or CLASSIFIER_FEATURES)]
+    F = np.asarray(F, np.float32).reshape(-1, len(FEATURE_NAMES))
     valid = valid_windows(F) if len(F) else np.zeros(0, bool)
     proba = model.predict_proba(F[:, cols]) if valid.any() else np.zeros((len(F), len(model.classes_)))
-    t3 = time.perf_counter()
     res = aggregate(proba, model.classes_, valid)
-    t4 = time.perf_counter()
-    return res, {"window_mode": info["mode"], "select_ms": (t1 - t0) * 1e3, "features_ms": (t2 - t1) * 1e3,
-                 "model_ms": (t3 - t2) * 1e3, "vote_ms": (t4 - t3) * 1e3, "total_ms": (t4 - t0) * 1e3}
+    return guard(res, F[valid], ood) if guarded else res

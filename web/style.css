@@ -475,6 +475,8 @@ input.num.tiny { width: 52px; padding: 1px 4px; }
 .insp-mod .mod-tag { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; border: 1px solid; border-radius: 3px; padding: 0 4px; }
 .insp-mod.identified .mod-class { color: var(--trace); }
 .insp-mod.identified .mod-tag { color: var(--trace); border-color: #7fe0a055; }
+.insp-mod.family .mod-class { color: var(--accent, #4fb3ff); }
+.insp-mod.family .mod-tag { color: var(--accent, #4fb3ff); border-color: #4fb3ff55; }
 .insp-mod.rule .mod-class, .insp-mod.unknown .mod-class { color: var(--truth-line); }
 .insp-mod.rule .mod-tag, .insp-mod.unknown .mod-tag { color: var(--truth-line); border-color: #ffc44d55; }
 .insp-mod.no_signal .mod-class, .insp-mod.refused .mod-class, .insp-mod.off .mod-class { color: var(--muted); font-size: 15px; }

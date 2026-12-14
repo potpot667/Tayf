@@ -10,11 +10,15 @@ Order of evidence (strongest first):
      them apart), with Wi-Fi as a family hypothesis, marked as a rule;
   3. ML       - the frozen XGBoost on burst-aligned 4096-sample windows of the signal's channel,
      soft vote over the valid windows, Unknown below 0.6 confidence / 0.6 agreement
-     (tayf.ml.signal_level; evaluation: tayf.ml.signal_eval, reports in data/ml/signal_eval_v2_burst).
+     (tayf.ml.signal_level; evaluation: tayf.ml.signal_eval, reports in data/ml/signal_eval_v2_burst);
+     then the guard (signal_level.guard): a named class must be like its training examples (distance
+     check, tayf.ml.ood) or it is withdrawn; with no class, the modulation FAMILY answers when its
+     classes together pass the same 0.6 / 0.6 rule ("FSK family").
 Signal families are added as HYPOTHESES only (labels.families_for).
 
 Every result carries a `status` the dashboard switches on (it never re-derives the decision):
   identified  - the ML vote gave a class;            unknown     - the ML ran but is not sure enough;
+  family      - a modulation family, not one class (e.g. "FSK family");
   rule        - the noise-like wideband rule;        no_signal   - no usable signal (Inspector or windows);
   refused     - out of spec / LO in the channel;     unavailable - no model file;
   error / off - set by the session manager (classifier failed / switched off).
@@ -29,7 +33,8 @@ import numpy as np
 
 from ..paths import ML_DIR
 from . import signal_level as sl
-from .labels import families_for
+from . import ood as ood_mod
+from .labels import MOD_FAMILIES, families_for
 from .real import CHANNEL_RATIO
 
 MODEL_NAME = "xgb_synthetic_v1"
@@ -38,6 +43,7 @@ MAX_CAPTURE_S = 1.0           # of the capture used for classification (longer f
 MAX_SAMPLES = 20_000_000
 MAX_WINDOWS = 32              # signal_eval: no confident errors from 10 windows up; features cost ~10 ms each
 NOISE_LIKE_WIDEBAND = "Noise-like wideband"
+USE_GUARD = True               # distance check + family level (signal_level.guard); False only for evaluation runs
 LO_GUARD_FRAC = 0.002          # of the sample rate, around the LO (as tayf.ml.real.check)
 
 
@@ -80,14 +86,15 @@ def channel(x: np.ndarray, fs: float, offset_hz: float, fs_out: float, notch_off
     return y.astype(np.complex64), fs * m / n
 
 
-STATUSES = ("identified", "unknown", "rule", "no_signal", "refused", "unavailable", "error", "off")
+STATUSES = ("identified", "family", "unknown", "rule", "no_signal", "refused", "unavailable", "error", "off")
 
 
 def _result(decision: str | None, basis: str, evidence: str, status: str, **kw) -> dict:
     out = {"decision": decision, "status": status, "basis": basis, "evidence": evidence, "model": None,
            "confidence": None, "agreement": None, "runner_up": None, "runner_up_conf": None, "votes": {},
            "mean_proba": {}, "n_windows": 0, "n_valid": 0, "window_mode": None, "oversampling": None,
-           "families": [], "ms": {}}
+           "families": [], "level": None, "mod_family": None, "family_conf": None, "family_agreement": None,
+           "ood": None, "ms": {}}
     out.update(kw)
     return out
 
@@ -123,7 +130,9 @@ def classify_capture(x: np.ndarray, fs: float, fc: float, f_center_hz: float, ob
         return _result(sl.UNKNOWN, "the signal's channel contains the LO (HackRF DC spike): tune "
                                    f"{(half + LO_GUARD_FRAC * fs) / 1e3:.0f} kHz or more away and inspect again", "none", "refused",
                        oversampling=round(ratio, 2))
+    own = model is None
     model = model if model is not None else load_model()
+    guard = ood_mod.load(MODEL_NAME) if own and USE_GUARD else None
     if model is None:
         return _result(sl.UNKNOWN, f"model file missing ({MODEL_PATH.name})", "none", "unavailable")
     fs_out = ratio * obw_hz
@@ -135,22 +144,21 @@ def classify_capture(x: np.ndarray, fs: float, fc: float, f_center_hz: float, ob
     y, fsc = channel(x, fs, f_center_hz - fc, fs_out, [l - f_center_hz for l in lines])
     t1 = time.perf_counter()
     res, ms = sl.classify_channel(model, y, fsc, selection="burst", oversampling=fsc / obw_hz,
-                                  max_windows=MAX_WINDOWS)
+                                  max_windows=MAX_WINDOWS, ood=guard, guarded=USE_GUARD)
     mode = ms.pop("window_mode", None)
     ms = {"channel_ms": round((t1 - t0) * 1e3, 1), **{k: round(v, 1) for k, v in ms.items()},
           "all_ms": round((time.perf_counter() - t0) * 1e3, 1)}
     d = res.as_dict()
-    if d["decision"] == sl.NOISE or d["n_windows"] == 0:
-        status = "no_signal"         # the Inspector saw something, but no analysis window holds a usable signal
-    elif d["decision"] == sl.UNKNOWN:
-        status = "unknown"
-    else:
-        status = "identified"
-    fams = [f.name for f in families_for(d["decision"], f_center_hz, obw_hz)] if d["decision"] not in (sl.UNKNOWN, sl.NOISE) else []
+    status = sl.status_of(res)       # no_signal: the Inspector saw something, but no analysis window holds a usable signal
+    named = MOD_FAMILIES[d["family"]] if status == "family" else (d["decision"],) if status == "identified" else ()
+    fams = list(dict.fromkeys(f.name for m in named if m != sl.NOISE for f in families_for(m, f_center_hz, obw_hz)))
+    if d["ood"] is None and own and USE_GUARD and status in ("identified", "family", "unknown") and d["decision"] != sl.NOISE:
+        d["ood"] = {"checked": False, "ok": True, "note": "distance check unavailable (no guard file)"}
     return _result(d["decision"], d["basis"] if d["basis"] != "vote" else
                    f"{d['n_valid']} of {d['n_windows']} windows voted, {int(100 * (d['agreement'] or 0))} % agree",
-                   "rule" if d["decision"] == sl.NOISE else ("ml" if d["model_top"] else "none"), status,
+                   "rule" if status == "no_signal" else ("ml" if d["model_top"] else "none"), status,
                    model=MODEL_NAME, mean_proba={k: round(v, 4) for k, v in sorted(d["mean_proba"].items(), key=lambda kv: -kv[1])}, confidence=d["confidence"], agreement=d["agreement"], runner_up=d["runner_up"],
                    runner_up_conf=d["runner_up_conf"], votes=d["votes"], n_windows=d["n_windows"], n_valid=d["n_valid"],
                    model_top=d["model_top"], window_mode=mode, oversampling=round(fsc / obw_hz, 2),
-                   lines_notched_hz=lines, families=fams, ms=ms)
+                   lines_notched_hz=lines, families=fams, level=d["level"], mod_family=d["family"],
+                   family_conf=d["family_conf"], family_agreement=d["family_agreement"], ood=d["ood"], ms=ms)
