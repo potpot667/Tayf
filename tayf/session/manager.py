@@ -357,7 +357,7 @@ class SessionManager:
         def bare(decision, basis, status):           # same keys as tayf.ml.classify results
             return {"decision": decision, "status": status, "basis": basis, "evidence": "none", "votes": {},
                     "mean_proba": {}, "families": [], "n_windows": 0, "n_valid": 0, "level": None, "mod_family": None,
-                    "family_conf": None, "family_agreement": None, "ood": None, "ms": {}}
+                    "family_conf": None, "family_agreement": None, "ood": None, "checks": [], "verified": [], "ms": {}}
         if not self.classify_on:
             return bare(None, "modulation estimate switched off", "off")
         if not ins.signal_found:

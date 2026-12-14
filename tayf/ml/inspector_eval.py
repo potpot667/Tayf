@@ -61,6 +61,9 @@ def outcome(label: str, status: str | None, decision: str | None) -> str:
     if label == "Noise":
         return "correct" if status in ("no_signal", None) or decision == "Noise" else \
             ("abstain" if status in ("unknown", "refused", "unavailable", "error", "off") else "wrong")
+    if status == "verified":                         # an independent check proved it (step 4)
+        names = {n.strip().split(" ")[0] for n in (decision or "").split("+")}
+        return "correct" if label in names else "wrong"
     if status == "identified":
         return "correct" if decision == label else "wrong"
     if status == "family":
@@ -77,6 +80,7 @@ def _rates(df: pd.DataFrame) -> dict:
     return {"n": n, **{k: int(c.get(k, 0)) for k in ("correct", "wrong", "family", "abstain")},
             "coverage": float(c.get("correct", 0) / n) if n else None,
             "family_rate": float(c.get("family", 0) / n) if n else None,
+            "verified": int((df["status"] == "verified").sum()) if "status" in df else 0,
             "wrong_rate": float(c.get("wrong", 0) / n) if n else None}
 
 
@@ -123,6 +127,8 @@ def run_real(progress=print) -> pd.DataFrame:
                    "family_conf": mod.get("family_conf"),
                    "ood_distance": (mod.get("ood") or {}).get("distance"), "ood_threshold": (mod.get("ood") or {}).get("threshold"),
                    "ood_ok": (mod.get("ood") or {}).get("ok"),
+                   "checks": "; ".join(f"{c['check']}: {c['result']}" for c in mod.get("checks") or []),
+                   "checks_s": (mod.get("ms") or {}).get("checks_ms", 0) / 1e3,
                    "basis": mod.get("basis") or err, "classify_s": (mod.get("ms") or {}).get("all_ms", 0) / 1e3,
                    "inspect_s": wall}
             row["outcome"] = outcome(row["label"], row["status"], row["decision"])
@@ -267,6 +273,8 @@ def run(name: str = "baseline", real: bool = True, guard: bool = True, progress=
     om = open_model()
     g = guards(model, om) if guard else (None, None)
     summary["guard"] = bool(guard)
+    from . import classify as _cl
+    summary["checks"] = bool(_cl.USE_CHECKS)
     syn_all = run_synthetic(model, om, ood=g)
     syn_hi = run_synthetic(model, om, min_snr=10.0, ood=g)
     syn_all.assign(subset="all").pipe(lambda d: pd.concat([d, syn_hi.assign(subset="snr>=10")])) \
@@ -291,14 +299,17 @@ def _pct(v) -> str:
 def report(s: dict) -> str:
     L = [f"# Inspector modulation estimate: evaluation `{s['name']}`", "",
          f"{s['created']} · model `{s['model']}` · thresholds {s['thresholds']} · "
-         f"distance check + family level: {'on' if s.get('guard') else 'off'}", ""]
+         f"distance check + family level: {'on' if s.get('guard') else 'off'} · "
+         f"independent checks: {'on' if s.get('checks') else 'off'}", ""]
     if "real" in s:
         r = s["real"]
         k, u, n = r["known"], r["unsupported"], r["noise"]
         L += [f"## A. Real recordings ({r['signals']} signals, {r['sessions']} sessions)", "",
               "| Set | n | correct | wrong | family | abstain | coverage | wrong rate |", "|---|---|---|---|---|---|---|---|",
               f"| known classes ({k['sessions']} sessions) | {k['n']} | {k['correct']} | {k['wrong']} | {k['family']} | {k['abstain']} | {_pct(k['coverage'])} | {_pct(k['wrong_rate'])} |",
-              f"| unsupported (OFDM/DSSS at 20 MS/s) | {u['n']} | – | {u['wrong']} | {u['family']} | {u['abstain']} | – | {_pct(u['wrong_rate'])} |",
+              f"| unsupported by the model (OFDM/DSSS at 20 MS/s) | {u['n']} | {u['correct']} | {u['wrong']} | {u['family']} | {u['abstain']} | {_pct(u['coverage'])} | {_pct(u['wrong_rate'])} |", "",
+              f"Verified by an independent check: known {k.get('verified', 0)}/{k['n']}, unsupported {u.get('verified', 0)}/{u['n']}, "
+              f"noise {n.get('verified', 0)}/{n['n']} (must be 0).",
               f"| noise | {n['n']} | {n['correct']} | {n['wrong']} | – | {n['abstain']} | {_pct(n['coverage'])} | {_pct(n['wrong_rate'])} |", "",
               f"Class-balanced coverage (known): {_pct(k['class_balanced_coverage'])}", "",
               "| Known class | n | correct | wrong | abstain |", "|---|---|---|---|---|"]
@@ -335,6 +346,7 @@ def compare(a: str, b: str) -> str:
             s = (s or {}).get(k)
         return s
     keys = [("real known coverage", ("real", "known", "coverage")),
+            ("real unsupported coverage (verified)", ("real", "unsupported", "coverage")),
             ("real known family answers", ("real", "known", "family_rate")), ("real known wrong rate", ("real", "known", "wrong_rate")),
             ("real unsupported wrong rate", ("real", "unsupported", "wrong_rate")), ("real noise wrong rate", ("real", "noise", "wrong_rate")),
             ("synth B coverage (all)", ("synthetic", "all", "frozen_all_classes", "coverage")),

@@ -53,6 +53,7 @@ def main() -> None:
     ev.add_argument("--no-real", action="store_true", help="Synthetic sets only (fast)")
     ev.add_argument("--compare", nargs=2, metavar=("A", "B"), help="Print two earlier runs side by side instead")
     ev.add_argument("--no-guard", action="store_true", help="Without the distance check + family level (step 3)")
+    ev.add_argument("--no-checks", action="store_true", help="Without the independent checks (step 4)")
 
     sub.add_parser("ml-ood-fit", help="Fit the distance check (OOD guard) of the frozen model from synthetic train")
 
@@ -113,6 +114,9 @@ def main() -> None:
             if a.no_guard:
                 from .ml import classify
                 classify.USE_GUARD = False
+            if a.no_checks:
+                from .ml import classify
+                classify.USE_CHECKS = False
             ie.run(a.name, real=not a.no_real, guard=not a.no_guard)
     elif a.cmd == "ml-ood-fit":
         from .ml import ood

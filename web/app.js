@@ -1215,6 +1215,7 @@ function showInspection(r) {
 // Modulation estimate: shows the backend's result as is (tayf.ml.classify; the frontend never decides).
 const MOD_STATUS = {
   identified: ["ML estimate", "Frozen XGBoost model, soft vote over burst-aligned 4096-sample windows of the signal's channel."],
+  verified: ["verified", "Proved by an independent check - a physical fingerprint of the signal (OFDM cyclic prefix, 802.11b Barker code, BLE packets with a valid CRC) - not by the ML model."],
   family: ["family", "No single class, but its modulation family: the family's classes together pass the 0.6 score / 60 % agreement rule and the signal is like their trained examples."],
   unknown: ["Unknown", "No class is claimed: the model is not sure enough (score < 0.6, windows disagree, < 3 valid windows), or the signal is unlike the trained examples of the class it named (distance check)."],
   rule: ["rule", "Not the ML model: the Inspector's noise-like check (flat spectrum, noise-like envelope). It cannot tell OFDM from DSSS, so neither is claimed."],
@@ -1231,7 +1232,7 @@ function showModulation(r) {
   const pct = (v) => v == null ? "–" : `${Math.floor(100 * v)} %`;
   const score = (v) => v == null ? "–" : (Math.floor(100 * v) / 100).toFixed(2);   // floor: 0.597 never reads as 0.60
   const title = {
-    identified: m.decision, family: m.decision, rule: m.decision, unknown: "Unknown",
+    verified: m.decision, identified: m.decision, family: m.decision, rule: m.decision, unknown: "Unknown",
     no_signal: r.signal_found ? "No usable signal in the analysis windows" : "No usable signal",
     refused: "Not classified", unavailable: "Classifier unavailable", error: "Classification failed", off: "Estimate off",
   }[st] || m.decision || "–";
@@ -1254,11 +1255,16 @@ function showModulation(r) {
   if (st === "rule") h += `<div class="mod-why">Wideband and noise-like: OFDM or DSSS, not verified as either.</div>`;
   for (const f of m.families || []) h += `<div class="fam"><span class="mod-tag" data-tip="A guess from the modulation, band and width, not a decoded identity.">hypothesis</span><span>${esc(f)}</span></div>`;
   if (m.basis) h += `<div class="mod-why">${esc(m.basis)}</div>`;
+  const CK = { pass: ["✓", "pass"], fail: ["✗", "fail"], measured: ["≈", "measured"], present: ["+", "also present"], inconclusive: ["?", "inconclusive"] };
+  const shown = (m.checks || []).filter((c) => c.result !== "not_applicable");
+  if (shown.length) h += `<div class="checks"><div class="muted small" data-tip="Physical fingerprints checked without the ML model. A pass proves the modulation and outranks the model; a fail changes nothing (a weak or short capture can miss a fingerprint).">Independent checks</div>` +
+    shown.map((c) => `<div class="ck ${c.result}"><b>${CK[c.result]?.[0] || "·"}</b><span>${esc(c.check)}</span><span class="muted">${esc(c.evidence || c.result)}</span></div>`).join("") + "</div>";
   const votes = Object.entries(m.votes || {}), tech = [];
   if (m.model) tech.push(["Model", m.model]);
   if (m.runner_up) tech.push(["Runner-up", `${m.runner_up} ${score(m.runner_up_conf)}`]);
   if (m.window_mode) tech.push(["Windows", m.window_mode === "burst" ? "burst-aligned" : "even grid (continuous signal)"]);
   if (m.oversampling) tech.push(["Channel / signal width", `${m.oversampling}×`]);
+  for (const c of (m.checks || []).filter((c) => c.result === "not_applicable")) tech.push([c.check, "not applicable: " + c.evidence]);
   if (m.lines_notched_hz?.length) tech.push(["Receiver lines removed", m.lines_notched_hz.map((f) => fmtHz(f, 4)).join(", ")]);
   const ms = m.ms || {};
   if (ms.all_ms != null) tech.push(["Time", `${(ms.all_ms / 1000).toFixed(2)} s (channel ${Math.round(ms.channel_ms)} ms, windows ${Math.round(ms.select_ms)} ms, features ${Math.round(ms.features_ms)} ms, model ${Math.round(ms.model_ms)} ms)`]);
@@ -2188,7 +2194,7 @@ async function loadSessionList() {
       <span class="st${x.saved ? " saved" : ""}">${x.saved ? "&#10003;" : x.found ? "&#9734;" : "–"}</span>
       <span class="f">${fmtHz(x.f_hz, 4)}${x.trigger ? " ⏱" : ""}</span>
       <span class="muted">${new Date(x.time).toLocaleTimeString([], { hour12: false })}</span>
-      <span class="sub">${x.found ? [x.obw_hz && fmtHz(x.obw_hz, 1), x.activity, ["identified", "family", "rule"].includes(x.modulation_status) ? x.modulation : x.modulation_status === "unknown" ? "Unknown" : x.hint, x.status && (x.saved ? x.status : x.status + "?")].filter(Boolean).map(esc).join(" · ") : "no signal"}</span>
+      <span class="sub">${x.found ? [x.obw_hz && fmtHz(x.obw_hz, 1), x.activity, ["verified", "identified", "family", "rule"].includes(x.modulation_status) ? x.modulation : x.modulation_status === "unknown" ? "Unknown" : x.hint, x.status && (x.saved ? x.status : x.status + "?")].filter(Boolean).map(esc).join(" · ") : "no signal"}</span>
     </div>`).join("") : '<div class="empty">No inspections yet.</div>';
 }
 $("sess-list").onclick = async (e) => {

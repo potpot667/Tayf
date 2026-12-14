@@ -475,6 +475,13 @@ input.num.tiny { width: 52px; padding: 1px 4px; }
 .insp-mod .mod-tag { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; border: 1px solid; border-radius: 3px; padding: 0 4px; }
 .insp-mod.identified .mod-class { color: var(--trace); }
 .insp-mod.identified .mod-tag { color: var(--trace); border-color: #7fe0a055; }
+.insp-mod.verified .mod-class { color: var(--trace); }
+.insp-mod.verified .mod-tag { color: #0b0e12; background: var(--trace); border-color: var(--trace); }
+.insp-mod .checks { margin-top: 6px; display: grid; gap: 3px; }
+.insp-mod .ck { display: grid; grid-template-columns: 14px auto 1fr; gap: 6px; font-size: 12px; align-items: baseline; }
+.insp-mod .ck.pass b { color: var(--trace); } .insp-mod .ck.fail b { color: var(--muted); }
+.insp-mod .ck.present b { color: var(--accent); }
+.insp-mod .ck.measured b, .insp-mod .ck.inconclusive b { color: var(--muted); }
 .insp-mod.family .mod-class { color: var(--accent, #4fb3ff); }
 .insp-mod.family .mod-tag { color: var(--accent, #4fb3ff); border-color: #4fb3ff55; }
 .insp-mod.rule .mod-class, .insp-mod.unknown .mod-class { color: var(--truth-line); }

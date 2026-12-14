@@ -14,9 +14,13 @@ Order of evidence (strongest first):
      then the guard (signal_level.guard): a named class must be like its training examples (distance
      check, tayf.ml.ood) or it is withdrawn; with no class, the modulation FAMILY answers when its
      classes together pass the same 0.6 / 0.6 rule ("FSK family").
-Signal families are added as HYPOTHESES only (labels.families_for).
+  4. checks   - independent physical fingerprints (tayf.dsp.verify): OFDM cyclic prefix, 802.11b
+     Barker code, BLE packets with a valid CRC. A pass outranks 1-3 (status "verified"); a fail is
+     never a veto (a short or weak capture can miss a fingerprint). FSK index: shown, never decides.
+Signal families are added as HYPOTHESES only (labels.families_for), except a decoded BLE identity.
 
 Every result carries a `status` the dashboard switches on (it never re-derives the decision):
+  verified    - an independent check proved it (OFDM cyclic prefix, DSSS Barker code, BLE decode);
   identified  - the ML vote gave a class;            unknown     - the ML ran but is not sure enough;
   family      - a modulation family, not one class (e.g. "FSK family");
   rule        - the noise-like wideband rule;        no_signal   - no usable signal (Inspector or windows);
@@ -43,6 +47,7 @@ MAX_CAPTURE_S = 1.0           # of the capture used for classification (longer f
 MAX_SAMPLES = 20_000_000
 MAX_WINDOWS = 32              # signal_eval: no confident errors from 10 windows up; features cost ~10 ms each
 NOISE_LIKE_WIDEBAND = "Noise-like wideband"
+USE_CHECKS = True              # independent checks (tayf.dsp.verify); False only for evaluation runs
 USE_GUARD = True               # distance check + family level (signal_level.guard); False only for evaluation runs
 LO_GUARD_FRAC = 0.002          # of the sample rate, around the LO (as tayf.ml.real.check)
 
@@ -86,7 +91,7 @@ def channel(x: np.ndarray, fs: float, offset_hz: float, fs_out: float, notch_off
     return y.astype(np.complex64), fs * m / n
 
 
-STATUSES = ("identified", "family", "unknown", "rule", "no_signal", "refused", "unavailable", "error", "off")
+STATUSES = ("verified", "identified", "family", "unknown", "rule", "no_signal", "refused", "unavailable", "error", "off")
 
 
 def _result(decision: str | None, basis: str, evidence: str, status: str, **kw) -> dict:
@@ -94,14 +99,26 @@ def _result(decision: str | None, basis: str, evidence: str, status: str, **kw) 
            "confidence": None, "agreement": None, "runner_up": None, "runner_up_conf": None, "votes": {},
            "mean_proba": {}, "n_windows": 0, "n_valid": 0, "window_mode": None, "oversampling": None,
            "families": [], "level": None, "mod_family": None, "family_conf": None, "family_agreement": None,
-           "ood": None, "ms": {}}
+           "ood": None, "checks": [], "verified": [], "ms": {}}
     out.update(kw)
     return out
 
 
 def classify_capture(x: np.ndarray, fs: float, fc: float, f_center_hz: float, obw_hz: float,
                      signal_found: bool = True, noise_like: bool = False, profile: dict | None = None,
-                     model=None, raw_lo: bool = True, width_hz: float | None = None) -> dict:
+                     model=None, raw_lo: bool = True, width_hz: float | None = None, checks: bool | None = None) -> dict:
+    """The ML / rule estimate (_estimate), then the independent checks (_apply_checks): a check that
+    passes outranks the estimate; a check that fails changes nothing."""
+    res = _estimate(x, fs, fc, f_center_hz, obw_hz, signal_found, noise_like, profile, model, raw_lo, width_hz)
+    if (USE_CHECKS if checks is None else checks) and signal_found and obw_hz and obw_hz > 0:
+        obw = min(obw_hz, width_hz) if width_hz else obw_hz
+        res = _apply_checks(res, x, fs, fc, f_center_hz, obw)
+    return res
+
+
+def _estimate(x: np.ndarray, fs: float, fc: float, f_center_hz: float, obw_hz: float,
+              signal_found: bool = True, noise_like: bool = False, profile: dict | None = None,
+              model=None, raw_lo: bool = True, width_hz: float | None = None) -> dict:
     """Modulation estimate for the signal at f_center_hz (absolute, Hz) with occupied bandwidth
     obw_hz, from a capture x (complex, sample rate fs, centred on fc). raw_lo=False for captures
     with no HackRF DC spike at fc (e.g. an already-channelized recording). width_hz = the width the
@@ -162,3 +179,56 @@ def classify_capture(x: np.ndarray, fs: float, fc: float, f_center_hz: float, ob
                    model_top=d["model_top"], window_mode=mode, oversampling=round(fsc / obw_hz, 2),
                    lines_notched_hz=lines, families=fams, level=d["level"], mod_family=d["family"],
                    family_conf=d["family_conf"], family_agreement=d["family_agreement"], ood=d["ood"], ms=ms)
+
+
+# ------------------------------------------------------------------ independent checks (step 4)
+VERIFIED_NAMES = {("OFDM",): "OFDM", ("DSSS",): "DSSS (802.11b)", ("DSSS", "OFDM"): "OFDM + DSSS", ("GFSK",): "GFSK"}
+
+
+def _apply_checks(res: dict, x, fs, fc, f_center_hz, obw_hz) -> dict:
+    from ..dsp import verify as vf
+    from .labels import mod_family
+    t0 = time.perf_counter()
+    off = f_center_hz - fc
+    checks = []
+    try:
+        checks.append(vf.ofdm_cyclic_prefix(x, fs, off, obw_hz))
+        checks.append(vf.dsss_barker(x, fs, off, obw_hz))
+        checks.append(vf.ble_identity(x, fs, fc, f_center_hz))
+    except Exception as e:                                   # a check must never break the estimate
+        checks.append({"check": "checks", "result": "inconclusive", "value": None, "evidence": f"check failed: {e}"})
+    passed = {c["check"] for c in checks if c["result"] == "pass"}
+    proves = {"OFDM cyclic prefix": "OFDM", "DSSS Barker code": "DSSS", "BLE decode": "GFSK"}
+    proved = sorted({proves[c] for c in passed if c in proves})
+    fsk_shown = "GFSK" in proved or mod_family(res.get("decision") or "") == "FSK" or res.get("mod_family") == "FSK"
+    if fsk_shown and obw_hz > 0:
+        try:
+            y, fsc = channel(x[:int(min(MAX_SAMPLES, fs * 1.0))], fs, off, CHANNEL_RATIO * obw_hz)
+            checks.append(vf.fsk_index(y, fsc))
+        except Exception as e:
+            checks.append({"check": "FSK index", "result": "inconclusive", "value": None, "evidence": f"failed: {e}"})
+    res = dict(res)
+    res["checks"] = checks
+    res.setdefault("ms", {})["checks_ms"] = round((time.perf_counter() - t0) * 1e3, 1)
+    if not proved:
+        return res
+    name = VERIFIED_NAMES.get(tuple(proved), " + ".join(proved))
+    before = res.get("decision") if res.get("status") in ("identified", "family", "rule") else None
+    fams = []
+    for c in checks:
+        if c["result"] != "pass":
+            continue
+        if c["check"] == "BLE decode":
+            fams.append(f"Bluetooth LE (decoded: {c['value']['packets_crc_ok']} packets, CRC OK)")
+        elif c["check"] == "DSSS Barker code":
+            fams.append("Wi-Fi 802.11b (Barker code at 11 Mchip/s)")
+        elif c["check"] == "OFDM cyclic prefix":
+            sysname = c["value"]["system"]
+            fams.append(f"{sysname} (symbol {c['value']['lag_us']} us)" if "Wi-Fi" not in sysname or
+                        2.4e9 <= f_center_hz <= 7.2e9 else f"OFDM with {sysname} numerology")
+    fams += ["802.11b DSSS packets also on the channel (other transmitters)" for c in checks if c["result"] == "present"]
+    basis = "; ".join(c["evidence"] for c in checks if c["result"] == "pass")
+    if before and before not in proved and before != name:
+        basis += f" (the {'rule' if res['status'] == 'rule' else 'model'} said {before}; the check outranks it)"
+    res.update(decision=name, status="verified", evidence="check", basis=basis, verified=proved, families=fams)
+    return res
