@@ -9,7 +9,7 @@ import json
 import threading
 import time
 from datetime import datetime, timedelta
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -20,10 +20,14 @@ from ..store.layout import Layout, parse_session
 from ..core.models import ReceiverSettings
 from ..core.sigmf_io import SigMFRecording, to_complex, write_recording
 from ..dsp.dc import remove_dc
-from ..dsp.detect import DetectorConfig, detect, shape_for
+from ..core.quality import measure_quality
+from ..dsp.evidence import activity_slots
+from ..dsp.preprocess import CLASSIFIER_V1, INSPECTOR_V1
+from ..ml import outcome
+from ..ml.outcome import ProcessingError
+from ..dsp.engine import CLIP_DETECT_PCT, DetectionEngine, block_len, detect_recording, step_len
 from ..dsp.inspect import inspect as inspect_signal, time_views
 from ..dsp.trigger import BurstTrigger, TriggerConfig
-from ..dsp.track import Tracker
 from ..dsp.health import measure_health
 from ..dsp.spectrum import overview_rows, spectrum_frame
 from ..receiver.agc import AGC
@@ -36,10 +40,8 @@ from ..sources.sweep import HackRFSweep, SimSweep, SweepSource, check_range
 from ..store.db import Store
 from ..store.history import origin_of
 
-CLIP_DETECT_PCT = 0.01              # frames clipping more than this are not used for detection
 CLIP_MEMORY_S = 3.0                 # receiver status remembers clipping this long
-HOLD_S = 0.3                        # detection runs on a peak-hold of this much recent spectrum
-MAX_SAMPLES_PER_FRAME = 262_144     # caps CPU per frame at high sample rates
+MAX_SAMPLES_PER_FRAME = 262_144     # caps the DISPLAY's CPU per frame at high sample rates (detection has its own accounting)
 NFFT_CHOICES = (256, 512, 1024, 2048, 4096, 8192, 16384)
 
 
@@ -77,14 +79,16 @@ class SessionManager:
         self.tmp_dir = self.layout.tmp
         self._insp: dict[str, dict] = {}                  # key -> {"r", "iq", "health", "session", ...}
         self._clear_tmp()
-        # Detection (Phase 3): detector + tracker run on every displayed frame
+        # Detection (tayf.dsp.engine): its own FFT, DC removal and sample accounting; live it follows the
+        # radio's stream in its own thread, recordings are also searched completely (offline job)
         self.detect_on = True
         self.classify_on = True                 # modulation estimate on every inspection (tayf.ml.classify)
         # load the frozen model in the background now: loading it takes ~3 s, which would otherwise
         # land on the first inspection
         threading.Thread(target=self._warm_classifier, name="classifier-warmup", daemon=True).start()
-        self.det_cfg = DetectorConfig()
-        self.tracker = Tracker()
+        self.engine = DetectionEngine()
+        self.offline: dict | None = None        # the complete search of the open recording
+        self._pending_closed: list[dict] = []   # recordings: finished playback tracks, saved when the session ends
         self.closed_tracks: list[dict] = []     # summaries of finished tracks (also saved to the database)
         self._seen_cache: dict[int, dict] = {}  # track id -> seen before? (history, for the Signals table)
         self.boxes: list[dict] = []             # the latest frame's detections, with track IDs
@@ -92,7 +96,6 @@ class SessionManager:
         self._det_cost_s = 0.0
         self._det_last_t = 0.0
         self._profile: dict | None = None
-        self._shape_cache: dict = {}
         self.last_inspection: dict | None = None
         self._series: dict[str, dict] = {}       # full-resolution time series of recent inspections (zoom)
         self._n_insp = 0
@@ -135,6 +138,7 @@ class SessionManager:
             self.active = ActiveSession(sid, "live", source, playback=Playback(playing=True))
             self.agc = None
             self._changed()
+            threading.Thread(target=self._detect_live, args=(self.active,), name="live-detector", daemon=True).start()
             return self.active
 
     def open_scan(self, radio: str = "hackrf", f_lo_hz: float = 87e6, f_hi_hz: float = 109e6,
@@ -161,6 +165,8 @@ class SessionManager:
 
     def close(self) -> None:
         self.disarm()
+        if self.offline:
+            self.offline["cancel"].set()
         with self._lock:
             if self.active:
                 if self.active.mode == "live":
@@ -181,71 +187,133 @@ class SessionManager:
     def _end_tracks(self, a: ActiveSession) -> None:
         self.tracker.close_all()
         self._save_closed(a)
+        if self._pending_closed:                # a recording that was played: one sighting per signal
+            job = self.offline
+            full = job["result"]["tracks"] if job and job["state"] == "done" else None
+            self.store.add_candidate_summaries(a.id, self._origin(a), full if full is not None else self._pending_closed, a.recording_id)
+            self._pending_closed = []
+        self.offline = None
         self._seen_cache = {}
-        self.boxes, self._shape_cache = [], {}
+        self.engine.reset()
+        self.boxes = []
         self._profile = None                    # reloaded on next use (it may have been re-measured)
         self.det_rev += 1
 
-    def _detect(self, a: ActiveSession, frame: SpectrumFrame, track: bool = True) -> None:
-        """Run the detector on a displayed frame and (for new frames) the tracker.
-        Skips frames when detection is expensive (large scans) to keep the CPU free."""
-        now = time.monotonic()
-        if not self.detect_on or now - self._det_last_t < min(1.0, 3 * self._det_cost_s):
-            return
-        t0 = time.perf_counter()
+    @property
+    def tracker(self):
+        return self.engine.tracker
+
+    @property
+    def det_cfg(self):
+        return self.engine.cfg
+
+    def _load_profile(self) -> dict:
         if self._profile is None:
             self._profile = load_profile(self.profile_dir) or {}
-        # The receiver's floor shape only fits spectra from this HackRF (not scans:
-        # hackrf_sweep stitches its own segments; not other receivers' files).
-        shape = None
-        hw = a.source.settings.hardware or ""
-        if a.mode != "scan" and "HackRF" in hw:
-            key = (len(frame.freqs_hz), float(frame.freqs_hz[1] - frame.freqs_hz[0]))
-            if key not in self._shape_cache:
-                self._shape_cache[key] = shape_for(self._profile, frame)
-            shape = self._shape_cache[key]
-        spurs = [c["freq_hz"] for c in (self._profile or {}).get("internal_carriers", [])]
-        lo = None if a.mode == "scan" else frame.center_freq_hz
-        # Detect on a short peak-hold (the last HOLD_S of frames): a bursty signal (Wi-Fi at a
-        # few % airtime) leaves only pieces of packets in one 13 ms frame, but its full shape
-        # within 0.3 s. Scans are already averages of whole sweeps; paused views have no new frames.
-        n_held = 1
-        if a.mode != "scan" and track and self.health.get("clip_pct", 0) > CLIP_DETECT_PCT:
-            # a clipped frame's spectrum holds false lines (splatter): not used for detection
-            self.det_clipped = getattr(self, "det_clipped", 0) + 1
-            self._det_last_t = now
-            return
-        if a.mode != "scan" and track:
-            frame, n_held = self._held(frame)
-        dets, info = detect(frame, self.det_cfg, shape_db=shape, spurs_hz=spurs, lo_hz=lo, n_held=n_held)
-        if track:
-            span = (float(frame.freqs_hz[0]), float(frame.freqs_hz[-1]))
-            pairs = self.tracker.update(dets, frame.time.timestamp(), span)
-            self._save_closed(a)
-        else:
-            pairs = [(d, None) for d in dets]
-        confirmed = {tr["id"] for tr in self.tracker.table()}
-        self.boxes = [{**d.to_dict(), "track": tid, "confirmed": tid in confirmed} for d, tid in pairs]
-        self.det_floor_dbfs = info["floor_dbfs"]
-        self.det_rev += 1
-        self._det_cost_s = time.perf_counter() - t0
-        self._det_last_t = now
+        return self._profile
 
-    def _held(self, frame: SpectrumFrame) -> tuple[SpectrumFrame, int]:
-        """Bin-wise maximum of the frames of the last HOLD_S on the same grid (reset on a
-        retune, a new rate/FFT size or a recording seek)."""
-        key = (len(frame.freqs_hz), round(float(frame.freqs_hz[0])), float(frame.freqs_hz[1] - frame.freqs_hz[0]))
-        t = frame.time.timestamp()
-        h = getattr(self, "_hold", None)
-        if h is None or h["key"] != key or t < h["frames"][-1][0]:
-            h = self._hold = {"key": key, "frames": []}
-        h["frames"].append((t, frame.power_dbfs))
-        h["frames"] = [(tt, p) for tt, p in h["frames"] if t - tt <= HOLD_S]
-        if len(h["frames"]) == 1:
-            return frame, 1
-        held = np.max(np.stack([p for _, p in h["frames"]]), axis=0)
-        return SpectrumFrame(frame.freqs_hz, held, frame.rbw_hz, frame.center_freq_hz, frame.time,
-                             frame.offset_s, frame.n_averages), len(h["frames"])
+    def _publish(self, a: ActiveSession, boxes: bool = True) -> None:
+        """The engine's latest result becomes what the dashboard shows."""
+        self._save_closed(a)
+        if boxes:
+            self.boxes = self.engine.boxes
+            self.det_floor_dbfs = self.engine.floor_dbfs
+        self.det_rev += 1
+        self._det_cost_s = self.engine.cost_s
+        self._det_last_t = time.monotonic()
+
+    def _is_hackrf(self, a: ActiveSession) -> bool:
+        # The measured floor shape only fits I/Q spectra from this HackRF (not scans: hackrf_sweep
+        # stitches its own segments; not other receivers' files).
+        return a.mode != "scan" and "HackRF" in (a.source.settings.hardware or "")
+
+    def _detect_block(self, a: ActiveSession, block: IQBlock) -> None:
+        """Recordings: every sample playback advances over (not only what the display draws)."""
+        if self.detect_on:
+            self.engine.at_setting(a.source.settings)
+            self.engine.process_block(block, self._load_profile(), self._is_hackrf(a))
+            self._publish(a)
+
+    def _detect_view(self, a: ActiveSession, block: IQBlock) -> None:
+        """Paused or seeked view: boxes for these samples only, no tracking, nothing counted."""
+        if self.detect_on and len(block) >= self.engine.nfft:
+            n = block_len(block.sample_rate_hz, self.engine.nfft)
+            b = IQBlock(block.samples[:n], block.sample_rate_hz, block.center_freq_hz, block.start_time, block.start_index)
+            self.engine.process_frame(self.engine.frame(b), self._load_profile(), self._is_hackrf(a), track=False)
+            self._publish(a)
+
+    def _detect_sweep(self, a: ActiveSession, frame: SpectrumFrame) -> None:
+        """Scans: spectra are all there is (already averages of whole sweeps). Skips frames when
+        detection is expensive (very fine bins) to keep the CPU free."""
+        if self.detect_on and time.monotonic() - self._det_last_t >= min(1.0, 3 * self._det_cost_s):
+            self.engine.process_frame(frame, self._load_profile(), has_lo=False, hold=False)
+            self._publish(a)
+
+    def _detect_live(self, a: ActiveSession) -> None:
+        """Live detection thread: follows the radio's stream on its own, whatever the display does
+        (paused, slow, no browser open). When the PC cannot keep up it skips ahead to the newest
+        samples; how many is counted (engine.coverage), never hidden."""
+        src, pos = a.source, None
+        while self.active is a:
+            fs = src.sample_rate_hz
+            if not self.detect_on or not fs:
+                pos = None
+                time.sleep(0.05)
+                continue
+            setting = src.settings
+            block, nxt, skipped = src.take(pos, step_len(fs, self.engine.nfft))
+            if block is None:
+                pos = nxt
+                time.sleep(0.005)
+                continue
+            half = self.engine.nfft // 2                       # overlap the next block, as inside a block
+            spectra = self.engine.prepare(block)               # the heavy part, without holding the session
+            with self._lock:
+                if self.active is not a:
+                    return
+                cov = self.engine.coverage
+                e0 = cov.examined
+                self.engine.at_setting(setting)
+                self.engine.process(spectra, self._load_profile(), self._is_hackrf(a))
+                if pos is not None and not skipped:            # the overlap was counted with the last block
+                    cov.received -= half
+                    cov.examined = max(e0, cov.examined - half)
+                cov.received += skipped
+                self._publish(a, boxes=a.playback.playing)
+            pos = nxt - half
+            time.sleep(0.001)
+
+    # --- complete search of a recording ------------------------------------------
+    def start_offline_detection(self) -> dict:
+        """Search the open recording from its first to its last sample in the background, independent of
+        playback (tayf.dsp.engine.detect_recording)."""
+        with self._lock:
+            a = self._require()
+            if a.mode != "recording":
+                raise RuntimeError("Only a recording can be searched completely")
+            if self.offline and self.offline["state"] == "running":
+                return self.offline_status()
+            job = self.offline = {"state": "running", "progress": 0.0, "result": None, "error": None, "cancel": threading.Event()}
+            profile = self._load_profile()
+            cfg, nfft, rec = replace(self.engine.cfg), self.engine.nfft, a.source.recording
+
+        def run():
+            try:
+                r = detect_recording(rec, cfg, nfft, profile, lambda p: job.update(progress=p), job["cancel"].is_set)
+                job.update(result=r, state=r["state"])
+            except Exception as e:                       # reported, never mistaken for "no signals"
+                job.update(state="error", error=str(e))
+        threading.Thread(target=run, name="offline-detector", daemon=True).start()
+        return self.offline_status()
+
+    def offline_status(self, tracks: bool = False) -> dict:
+        job = self.offline
+        if job is None:
+            return {"state": "idle"}
+        r = job["result"]
+        out = {"state": job["state"], "progress": round(job["progress"], 3), "error": job["error"],
+               "signals": len(r["tracks"]) if r else None, "coverage": r["coverage"] if r else None}
+        return {**out, "result": r} if tracks else out
 
     def _origin(self, a: ActiveSession) -> str:
         return origin_of(a.source.settings.hardware)
@@ -255,6 +323,9 @@ class SessionManager:
         closed = self.tracker.take_closed()
         if closed:
             self.closed_tracks = (self.closed_tracks + closed)[-500:]
+            if a.mode == "recording":           # written once, at the end (from the complete search if it is done)
+                self._pending_closed += closed
+                return
             self.store.add_candidate_summaries(a.id, self._origin(a), closed, a.recording_id)
 
     def _seen(self, a: ActiveSession, tr: dict) -> dict:
@@ -293,7 +364,10 @@ class SessionManager:
                 t0 = max(0.0, min(src.position_s, src.duration_s - seconds))
                 block = src.read_at(t0, int(seconds * fs))
         if mode == "live":
-            block = src.capture(seconds)
+            try:
+                block = src.capture(seconds)
+            except RuntimeError as e:                # the samples never came: no statement about the signal
+                raise ProcessingError("capture", e) from e
         return self._measure(a, block, f_hz, bw_hz, settings, track_id, track, save)
 
     @staticmethod
@@ -311,9 +385,15 @@ class SessionManager:
         history (with its time series for zooming and its I/Q in a temporary folder). It is
         saved permanently only on request (save_inspection), and only if a signal was found."""
         bw_hz = self._check_in_span(f_hz, bw_hz, block.center_freq_hz, block.sample_rate_hz)
+        quality = measure_quality(block)                 # on the raw samples, before DC removal
         x = remove_dc(block.samples)
-        ins = inspect_signal(x, block.sample_rate_hz, f_hz - block.center_freq_hz, bw_hz,
-                             f_tuned_hz=block.center_freq_hz)
+        try:
+            ins = inspect_signal(x, block.sample_rate_hz, f_hz - block.center_freq_hz, bw_hz,
+                                 f_tuned_hz=block.center_freq_hz)
+        except ValueError:                               # the request does not fit the capture
+            raise
+        except Exception as e:
+            raise ProcessingError("measurement", e) from e
         r = ins.to_dict()
         with self._lock:
             self._n_insp += 1
@@ -325,7 +405,14 @@ class SessionManager:
                   "time": block.start_time.isoformat(), "settings": settings.to_dict(), "track": track,
                   "series_key": key, **(extra or {})})
         r.update({"observation_id": None, "saved": False, "history": None, "iq_path": None})
-        r["modulation"] = self._classify(a, x, block, ins, bw_hz)
+        mod = self._classify(a, x, block, ins, bw_hz)
+        r["acquisition"] = quality
+        r["preprocessing"] = {"dc": "mean of the capture removed",
+                              "inspector": {**INSPECTOR_V1.as_dict(), "rate_hz": ins.fs_channel_hz},
+                              "classifier": None if not mod.get("preprocessing") else
+                              {**CLASSIFIER_V1.as_dict(), **mod["preprocessing"]}}
+        r["outcome"] = outcome.build(r, mod, quality)    # separate answers (schema 2) ...
+        r["modulation"] = {k: v for k, v in mod.items() if k not in ("windows", "distances", "preprocessing")}  # ... beside the old one
         entry = {"r": r, "iq": None, "health": self.health if a.mode == "live" else None,
                  "session": a.id, "origin": self._origin(a)}
         if ins.signal_found:
@@ -354,27 +441,27 @@ class SessionManager:
 
     def _classify(self, a: ActiveSession, x, block: IQBlock, ins, width_hz: float) -> dict:
         """Modulation estimate (tayf.ml.classify) for an inspected signal; never breaks the inspection."""
-        def bare(decision, basis, status):           # same keys as tayf.ml.classify results
+        def bare(decision, basis, status, reason=None):           # same keys as tayf.ml.classify results
             return {"decision": decision, "status": status, "basis": basis, "evidence": "none", "votes": {},
                     "mean_proba": {}, "families": [], "n_windows": 0, "n_valid": 0, "level": None, "mod_family": None,
-                    "family_conf": None, "family_agreement": None, "ood": None, "checks": [], "verified": [], "ms": {}}
+                    "family_conf": None, "family_agreement": None, "ood": None, "checks": [], "verified": [], "ms": {}, "reason": reason}
         if not self.classify_on:
-            return bare(None, "modulation estimate switched off", "off")
+            return bare(None, "modulation estimate switched off", "off", "switched_off")
         if not ins.signal_found:
-            return bare(None, "no reliable signal found by the Inspector", "no_signal")
+            return bare(None, "no reliable signal found by the Inspector", "no_signal", "not_present")
         # a DC spike sits at the centre only in raw ADC samples (live, or raw recordings); saved
         # captures are already channelized (cf32) around the signal
         try:
             from ..ml.classify import classify_capture
-            if self._profile is None:
-                self._profile = load_profile(self.profile_dir) or {}
+            self._load_profile()
             rec = a.source.recording if getattr(a.source, "kind", None) == "recording" else None
             raw = rec is None or rec.datatype in ("ci8", "cu8", "ci16_le")
             return classify_capture(x, block.sample_rate_hz, block.center_freq_hz, ins.f_center_hz, ins.obw_hz,
                                     signal_found=True, noise_like=bool(ins.noise_like), profile=self._profile,
-                                    raw_lo=raw, width_hz=width_hz)
+                                    raw_lo=raw, width_hz=width_hz,
+                                    active=activity_slots(ins.series["env"], ins.series["on_db"], ins.series["fs"], ins.bursts.continuous))
         except Exception as e:                       # a classifier failure must not lose the measurement
-            return bare("Unknown", f"classifier error: {e}", "error")
+            return {**bare("Unknown", f"classifier error: {e}", "error", "classifier_error"), "error_type": type(e).__name__}
 
     @staticmethod
     def _write_iq(base, ins, start_time, mode: str):
@@ -398,7 +485,7 @@ class SessionManager:
                         "hint": r["hints"][0]["value"] if r["hints"] else None, "saved": r.get("saved", False),
                         "modulation": (r.get("modulation") or {}).get("decision"),
                         "modulation_status": (r.get("modulation") or {}).get("status"),
-                        "observation_id": r.get("observation_id"),
+                        "observation_id": r.get("observation_id"), "outcome": outcome.brief(r.get("outcome")),
                         "status": (r.get("history") or {}).get("status"), "trigger": bool(r.get("trigger"))})
         return out
 
@@ -525,6 +612,7 @@ class SessionManager:
                 job["status"] = job["trigger"].status()
         except Exception as e:                                       # reported to the dashboard
             job["error"] = str(e)
+            job["error_stage"] = getattr(e, "stage", "waiting for a burst")
             job["status"] = {**job["trigger"].status(), "state": "error"}
 
     def _arm_measure_one(self, a: ActiveSession, job: dict, block: IQBlock, settings, extra: dict) -> None:
@@ -537,7 +625,7 @@ class SessionManager:
                                         "length_ms": extra["trigger"]["length_ms"], "peak_db": extra["trigger"]["peak_db"]})
                 job["result"] = r                                    # the latest one
             except Exception as e:
-                job["captures"].append({"error": str(e), "length_ms": extra["trigger"]["length_ms"]})
+                job["captures"].append({"error": str(e), "error_stage": getattr(e, "stage", "measurement"), "length_ms": extra["trigger"]["length_ms"]})
             finally:
                 job["pending"] -= 1
 
@@ -594,7 +682,7 @@ class SessionManager:
         a0 = max(trig.start_index, first)
         x = to_complex(raw[2 * (a0 - first): 2 * (trig.end_index - first)], "ci8")
         start_time = t_start + timedelta(seconds=(a0 - pos0) / fs)
-        return IQBlock(x, fs, lo, start_time, a0)
+        return IQBlock(x, fs, lo, start_time, a0, gaps=src.breaks_between(a0, a0 + len(x)), gaps_known=True, raw_adc=True)
 
     def _arm_recording(self, a: ActiveSession, job: dict) -> IQBlock | None:
         """Search the recording forward from the play position for the next burst."""
@@ -641,7 +729,7 @@ class SessionManager:
             status["state"] = "measuring"       # the trigger is done, the measurement is not yet
         st = {**status, "f_hz": job["f_hz"], "bw_hz": job["bw_hz"], "mode": job["mode"],
               "elapsed_s": round(time.monotonic() - job["started"], 1), "timeout_s": job["timeout_s"],
-              "error": job["error"], "repeat": job["repeat"]}
+              "error": job["error"], "error_stage": job.get("error_stage"), "repeat": job["repeat"]}
         if job["repeat"]:
             st.update({"captured": len(job["captures"]) + job["pending"], "measuring_n": job["pending"],
                        "captures": list(job["captures"]), "skipped_s": round(job["skipped_s"], 2)})
@@ -670,7 +758,8 @@ class SessionManager:
             if self.active:
                 tracks = [{**t, "seen": self._seen(self.active, t)} for t in tracks]
             return {"type": "det", "on": self.detect_on, "boxes": self.boxes, "tracks": tracks,
-                    "closed": len(self.closed_tracks), "cost_ms": round(1000 * self._det_cost_s, 1)}
+                    "closed": len(self.closed_tracks), "cost_ms": round(1000 * self._det_cost_s, 1),
+                    "coverage": self.engine.coverage.as_dict(), "offline": self.offline_status()}
 
     # --- recording from live --------------------------------------------
     def start_recording(self) -> dict:
@@ -909,8 +998,9 @@ class SessionManager:
 
     def next_frame(self) -> SpectrumFrame | None:
         """Advance by one display frame and return its spectrum.
-        Recordings: each frame averages the samples it advanced over (up to a CPU
-        cap), so at real-time speed no sample is skipped. Live: the newest samples."""
+        The display draws at most MAX_SAMPLES_PER_FRAME of the samples it advances over
+        (above ~5 MS/s: a part of them). Detection does not depend on it: recordings are
+        detected on every sample advanced over, live has its own thread."""
         with self._lock:
             a = self._require()
             if not a.playback.playing:
@@ -918,7 +1008,7 @@ class SessionManager:
             if a.mode == "scan":
                 frame = self._sweep_frame(a, a.source.take())
                 if frame is not None:
-                    self._detect(a, frame)
+                    self._detect_sweep(a, frame)
                 return frame
             n = self._samples_per_frame(a)
             if a.mode == "live":
@@ -929,9 +1019,9 @@ class SessionManager:
                     a.playback.playing = False
                     self._changed()
                 return None
-            frame = self._to_frame(a, block)
-            self._detect(a, frame)
-            return frame
+            if a.mode == "recording":        # live: the detector thread follows the stream itself
+                self._detect_block(a, block)
+            return self._to_frame(a, block)
 
     def current_frame(self) -> SpectrumFrame | None:
         """Spectrum at the playhead without moving it (paused or seeked view)."""
@@ -946,9 +1036,8 @@ class SessionManager:
                 block = a.source.latest(n)
             if block is None or len(block) < a.playback.nfft:
                 return None
-            frame = self._to_frame(a, block)
-            self._detect(a, frame, track=False)          # paused: boxes for this view, no tracking
-            return frame
+            self._detect_view(a, block)
+            return self._to_frame(a, block)
 
     def overview(self, rows: int = 300, nfft: int = 1024) -> tuple[np.ndarray, np.ndarray]:
         with self._lock:

@@ -49,6 +49,11 @@ class IQBlock:
     center_freq_hz: float
     start_time: datetime                # wall-clock time of the first sample
     start_index: int = 0                # position of the first sample in its stream
+    # Acquisition facts that travel with the samples (tayf.core.quality)
+    gaps: list = field(default_factory=list)     # discontinuities: {"sample" (in this block), "kind", "lost"}
+    gaps_known: bool = False            # True: the source reports lost samples, so no gaps means none
+    raw_adc: bool = False               # True: samples as they left the ADC (clipping can be counted)
+    inherited_quality: dict | None = None        # quality of the capture this (already filtered) file was cut from
 
     def __post_init__(self) -> None:
         self.samples = np.asarray(self.samples, dtype=np.complex64)

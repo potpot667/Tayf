@@ -14,6 +14,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from collections import deque
 from datetime import timedelta
 from pathlib import Path
 
@@ -47,6 +48,7 @@ class LiveSource:
         self.buffer_s = buffer_s
         self.gains = gains
         self.overflows = 0                # times the radio reported lost samples
+        self._breaks: deque = deque(maxlen=10_000)     # stream positions where samples were lost
         self._rec: SigMFWriter | None = None
         self._lock = threading.Lock()
         self._running = False
@@ -77,6 +79,7 @@ class LiveSource:
         self._size = int(self.buffer_s * self.sample_rate_hz)
         self._buf = np.zeros(2 * self._size, dtype=np.int8)
         self._total = 0                   # samples written since start
+        self._breaks.clear()
         self._valid_from = 0              # first sample after the last setting change
 
     def _invalidate(self) -> None:
@@ -84,7 +87,8 @@ class LiveSource:
         self._valid_from = self._total + int(SETTLE_S * self.sample_rate_hz)
         if self._rec is not None:
             # New capture segment in the recording, from the first settled sample on.
-            self._rec.new_capture(self._valid_from - self._rec_start_total, self.settings)
+            # position in the FILE: samples dropped by a slow disk are not in it
+            self._rec.new_capture(self._valid_from - self._rec_start_total - self.rec_dropped, self.settings)
 
     def _apply_frequency(self) -> None:
         self.radio.set_frequency(self.lo_hz)
@@ -136,6 +140,10 @@ class LiveSource:
             n = self.radio.read(chunk)
             if n < 0:
                 self.overflows += 1
+                with self._lock:          # the next sample does not follow the last one: remember where
+                    self._breaks.append(self._total)
+                    if self._rec is not None:
+                        self._mark_in_recording("overflow", None)
                 continue
             if n == 0:
                 continue
@@ -154,6 +162,31 @@ class LiveSource:
                 if self._rec is not None:
                     self._queue_for_recording(chunk[:2 * n])
 
+    def breaks_between(self, a: int, b: int) -> list[dict]:
+        """Lost-sample positions a < p < b of the stream, counted from a (tayf.core.quality)."""
+        return [{"sample": p - a, "kind": "overflow", "lost": None} for p in list(self._breaks) if a < p < b]
+
+    def take(self, pos: int | None, n: int) -> tuple[IQBlock | None, int | None, int]:
+        """The n samples after stream position pos, for a consumer that follows the stream (the
+        detector): (block or None if not there yet, next position, samples skipped). Starts at the
+        newest samples when pos is None, and jumps to them when it fell behind half the ring buffer."""
+        with self._lock:
+            n = min(n, self._size // 2)
+            skipped = 0
+            if pos is not None and pos > self._total:          # the stream was restarted (new sample rate)
+                pos = None
+            start = max(self._total - n, self._valid_from) if pos is None else max(pos, self._valid_from)
+            if self._total - start > self._size // 2:
+                skipped = self._total - n - start
+                start += skipped
+            if self._total - start < n:
+                return None, start, skipped
+            raw = self._copy(start, start + n)
+            total, fs, lo = self._total, self.sample_rate_hz, self.lo_hz
+            gaps = self.breaks_between(start, start + n)
+        return IQBlock(to_complex(raw, "ci8"), fs, lo, utc_now() - timedelta(seconds=(total - start) / fs), start,
+                       gaps=gaps, gaps_known=True, raw_adc=True), start + n, skipped
+
     def latest(self, n: int) -> IQBlock | None:
         """The newest n samples, or None if fewer than n have arrived since the
         last setting change."""
@@ -167,7 +200,8 @@ class LiveSource:
                 np.concatenate([self._buf[start:], self._buf[:end]])
             total, fs, lo = self._total, self.sample_rate_hz, self.lo_hz
         return IQBlock(to_complex(raw, "ci8"), fs, lo,
-                       utc_now() - timedelta(seconds=n / fs), total - n)
+                       utc_now() - timedelta(seconds=n / fs), total - n,
+                       gaps=self.breaks_between(total - n, total), gaps_known=True, raw_adc=True)
 
     def _copy(self, a: int, b: int) -> np.ndarray:
         """Raw samples a..b (absolute stream indices) from the ring buffer; caller holds the lock."""
@@ -203,7 +237,8 @@ class LiveSource:
                     got += end - pos
                     pos = end
         raw = np.concatenate(parts)
-        return IQBlock(to_complex(raw, "ci8"), fs, lo, start_time, pos - got)
+        return IQBlock(to_complex(raw, "ci8"), fs, lo, start_time, pos - got,
+                       gaps=self.breaks_between(pos - got, pos), gaps_known=True, raw_adc=True)
 
     def read_block(self, n_samples: int) -> IQBlock | None:
         return self.latest(n_samples)
@@ -224,6 +259,7 @@ class LiveSource:
             self._rec_queue: queue.Queue = queue.Queue()
             self._rec_queued = 0              # samples waiting in the queue
             self.rec_dropped = 0              # samples lost because the disk could not keep up
+            self._rec_in_file = 0             # samples accepted for the file so far
             self._rec_start_total = self._total
             self._rec_t0 = time.perf_counter()
             self._rec = writer
@@ -235,9 +271,19 @@ class LiveSource:
     def _queue_for_recording(self, raw: np.ndarray) -> None:
         if self._rec_queued > 2 * self.sample_rate_hz:      # > 2 s behind: disk too slow
             self.rec_dropped += len(raw) // 2
+            self._mark_in_recording("disk too slow", len(raw) // 2)
             return
+        self._rec_in_file += len(raw) // 2
         self._rec_queued += len(raw) // 2
         self._rec_queue.put(raw.copy())
+
+    def _mark_in_recording(self, kind: str, lost: int | None) -> None:
+        """Note a break at the current end of the file (one entry per place)."""
+        marks = self._rec.extra_global["tayf:discontinuities"]
+        if marks and marks[-1]["sample"] == self._rec_in_file and marks[-1]["kind"] == kind:
+            marks[-1]["lost"] = None if lost is None or marks[-1]["lost"] is None else marks[-1]["lost"] + lost
+        else:
+            marks.append({"sample": self._rec_in_file, "kind": kind, "lost": lost})
 
     def _writer(self, writer: SigMFWriter) -> None:
         while True:

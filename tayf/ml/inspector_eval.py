@@ -131,6 +131,20 @@ def run_real(progress=print) -> pd.DataFrame:
                    "checks_s": (mod.get("ms") or {}).get("checks_ms", 0) / 1e3,
                    "basis": mod.get("basis") or err, "classify_s": (mod.get("ms") or {}).get("all_ms", 0) / 1e3,
                    "inspect_s": wall}
+            o = r.get("outcome") or {}                   # schema 2: the separate answers, beside the old ones
+            d, ver = ((o.get("evidence") or {}).get("distance") or {}), ((o.get("evidence") or {}).get("verification") or [])
+            row.update({"o_processing": (o.get("processing") or {}).get("state", "failed"), "o_acquisition": (o.get("acquisition") or {}).get("state"),
+                        "o_presence": (o.get("presence") or {}).get("state", "undetermined"),
+                        "o_class_state": (o.get("classification") or {}).get("state"), "o_label": (o.get("classification") or {}).get("label"),
+                        "o_model_label": (o.get("classification") or {}).get("model_label"),
+                        "o_reasons": "; ".join(c["code"] for c in (o.get("uncertainty") or {}).get("reasons", [])),
+                        "o_cautions": "; ".join(c["code"] for c in (o.get("uncertainty") or {}).get("cautions", [])),
+                        "abs_distance": (d.get("absolute") or {}).get("value"), "rel_distance": (d.get("relative") or {}).get("value"),
+                        "nearest_other": (d.get("relative") or {}).get("nearest_other"),
+                        "association": "; ".join(f"{c['check']}: {c['association']['state']}, offset {c['association']['f_offset_hz'] / 1e3:+.1f} kHz, "
+                                                 f"covers {c['association']['signal_time_covered_pct']} %, inside {c['association']['evidence_in_signal_pct']} %"
+                                                 for c in ver if c.get("association")),
+                        "clip_pct": ((r.get("acquisition") or {}).get("clipping") or {}).get("pct")})
             row["outcome"] = outcome(row["label"], row["status"], row["decision"])
             rows.append(row)
             progress(f"[{i + 1}/{len(sigs)}] {row['label']:6s} {row['session']:28s} -> {row['status']} "

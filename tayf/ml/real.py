@@ -28,6 +28,7 @@ import numpy as np
 
 from ..core.sigmf_io import SigMFRecording, meta_path_for
 from ..dsp.inspect import inspect
+from ..dsp.preprocess import DATASET_V1, cut
 from ..store.layout import parse_session
 from .labels import MOD_CLASSES
 from .spec import CHANNEL_OVERSAMPLE, SNIPPET_LEN
@@ -124,13 +125,7 @@ def flat_channel(x: np.ndarray, fs: float, offset_hz: float, fs_out: float) -> t
     examples (an FFT cut without the Inspector channelizer's edge taper: the taper makes the
     channel edges look like a lower noise floor and the features read every snippet as a strong
     signal). One FFT of the whole span; the circular ringing of the sharp cut stays at the span ends."""
-    n = len(x)
-    m = max(SNIPPET_LEN, min(n, int(round(n * fs_out / fs))))
-    k0 = int(round(offset_hz / fs * n))
-    X = np.fft.fft(x)
-    idx = (k0 + np.arange(-(m // 2), m - m // 2)) % n
-    y = np.fft.ifft(np.fft.ifftshift(X[idx])) * (m / n)
-    return y.astype(np.complex64), fs * m / n
+    return cut(x, fs, offset_hz, DATASET_V1, fs_out=fs_out)
 
 
 def check(path: str | Path, f_hz: float, bw_hz: float, t0_s: float = 0.0, t1_s: float | None = None) -> dict:

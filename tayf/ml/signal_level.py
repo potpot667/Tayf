@@ -217,6 +217,9 @@ class SignalResult:
     family_conf: float | None = None   # summed mean probability of the family's classes
     family_agreement: float | None = None
     ood: dict | None = None            # distance check of the named class (tayf.ml.ood), None = not made
+    reason: str | None = None          # why no class: a code (tayf.ml.outcome.REASONS), None when a class is given
+    distances: dict | None = None      # absolute and relative distance of model_top, side by side (OODGuard.distances)
+    per_window: list = field(default_factory=list)   # {valid, snr_db, proba} of every window, in time order
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -228,9 +231,9 @@ def aggregate(proba: np.ndarray, classes, valid: np.ndarray, min_valid: int = MI
     classes = np.asarray(classes)
     n, nv = int(len(valid)), int(valid.sum())
     if n == 0:
-        return SignalResult(UNKNOWN, "no whole window in the capture", None, None, None, None, None, n_windows=0)
+        return SignalResult(UNKNOWN, "no whole window in the capture", None, None, None, None, None, n_windows=0, reason="no_window")
     if nv == 0:
-        return SignalResult(NOISE, "no signal in any window", None, None, None, None, None, n_windows=n)
+        return SignalResult(NOISE, "no signal in any window", None, None, None, None, None, n_windows=n, reason="no_usable_window")
     P = proba[valid]
     mean = P.mean(0)
     order = np.argsort(mean)[::-1]
@@ -245,11 +248,11 @@ def aggregate(proba: np.ndarray, classes, valid: np.ndarray, min_valid: int = MI
                        dict(sorted(votes.items(), key=lambda kv: -kv[1])),
                        {str(c): float(m) for c, m in zip(classes, mean)}, n, nv)
     if nv < min_valid:
-        res.basis = f"too few valid windows ({nv} < {min_valid})"
+        res.basis, res.reason = f"too few valid windows ({nv} < {min_valid})", "few_windows"
     elif mean[top] < unknown_conf:
-        res.basis = f"low confidence ({mean[top]:.3f} < {unknown_conf})"
+        res.basis, res.reason = f"low confidence ({mean[top]:.3f} < {unknown_conf})", "low_score"
     elif agree < min_agreement:
-        res.basis = f"windows disagree (agreement {agree:.3f} < {min_agreement})"
+        res.basis, res.reason = f"windows disagree (agreement {agree:.3f} < {min_agreement})", "windows_disagree"
     else:
         res.decision = str(classes[top])
         res.level = "class"
@@ -273,11 +276,13 @@ def classify_channel(model, y: np.ndarray, fs: float, features: list[str] | None
         return SignalResult(UNKNOWN, f"out of spec: channel only {oversampling:.1f}x the signal width "
                                      f"(the model needs >= {MIN_OVERSAMPLING}x)", None, None, None, None, None), {}
     t0 = time.perf_counter()
-    w, _, info = select_windows(y, fs, selection, max_windows)
+    w, starts, info = select_windows(y, fs, selection, max_windows)
     t1 = time.perf_counter()
     F = window_features(w, fs)
     t2 = time.perf_counter()
     res = decide(model, F, features, ood, guarded)
+    for row, s in zip(res.per_window, starts):               # where in the capture each window lies
+        row.update(t0_ms=round(1e3 * float(s) / fs, 4), t1_ms=round(1e3 * (float(s) + SNIPPET_LEN) / fs, 4))
     t3 = time.perf_counter()
     return res, {"window_mode": info["mode"], "select_ms": (t1 - t0) * 1e3, "features_ms": (t2 - t1) * 1e3,
                  "model_ms": (t3 - t2) * 1e3, "total_ms": (t3 - t0) * 1e3}
@@ -312,7 +317,7 @@ def guard(res: SignalResult, Fv: np.ndarray, ood=None, min_conf: float = UNKNOWN
         if not res.ood["ok"]:
             res.basis = (f"unlike the trained {res.decision} examples: not clearly nearer them than another "
                          f"class (relative distance {res.ood['distance']:.2f} > {res.ood['threshold']:.2f})")
-            res.decision, res.level = UNKNOWN, None
+            res.decision, res.level, res.reason = UNKNOWN, None, "unlike_training"
     elif res.decision == UNKNOWN and ood is not None and res.model_top != NOISE:
         res.ood = ood.check(Fv, res.model_top)          # shown with the Unknown, for the reader
     fam = mod_family(res.model_top)
@@ -350,4 +355,12 @@ def decide(model, F: np.ndarray, features: list[str] | None = None, ood=None, gu
     valid = valid_windows(F) if len(F) else np.zeros(0, bool)
     proba = model.predict_proba(F[:, cols]) if valid.any() else np.zeros((len(F), len(model.classes_)))
     res = aggregate(proba, model.classes_, valid)
-    return guard(res, F[valid], ood) if guarded else res
+    if guarded:
+        res = guard(res, F[valid], ood)
+    snr = F[:, FEATURE_NAMES.index("snr_est_db")]
+    res.per_window = [{"valid": bool(v), "snr_db": round(float(s), 2),
+                       "proba": {str(c): round(float(q), 4) for c, q in zip(model.classes_, p)} if v else None}
+                      for v, s, p in zip(valid, snr, proba)]
+    if ood is not None and res.model_top is not None:
+        res.distances = ood.distances(F[valid], res.model_top)
+    return res

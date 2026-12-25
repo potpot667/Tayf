@@ -55,6 +55,8 @@ def main() -> None:
     ev.add_argument("--no-guard", action="store_true", help="Without the distance check + family level (step 3)")
     ev.add_argument("--no-checks", action="store_true", help="Without the independent checks (step 4)")
 
+    sub.add_parser("ml-preprocess-eval", help="Compare preprocessing variants on the real signals with the frozen model")
+
     sub.add_parser("ml-ood-fit", help="Fit the distance check (OOD guard) of the frozen model from synthetic train")
 
     og = sub.add_parser("data-organize", help="Move old flat-layout files into data/sessions/... (dry run unless --apply)")
@@ -75,12 +77,32 @@ def main() -> None:
     r.add_argument("--vga", type=float, help="HackRF VGA (baseband) gain, dB")
     r.add_argument("--description", default="")
 
+    dt = sub.add_parser("detect", help="Find the signals in a whole recording (every sample) and print them")
+    dt.add_argument("recording"); dt.add_argument("--min-snr", type=float, default=6.0, help="dB over the local floor")
+    dt.add_argument("--nfft", type=int, default=2048); dt.add_argument("--json", help="also write the full result here")
+
     a = p.parse_args()
     if a.cmd == "serve":
         import uvicorn
         from .api.app import create_app
         print(f"Tayf data folder (database, recordings, observations): {Path(a.data).resolve()}")
         uvicorn.run(create_app(a.data), host=a.host, port=a.port)
+    elif a.cmd == "detect":
+        import json as _json
+        from .core.sigmf_io import SigMFRecording
+        from .dsp.detect import DetectorConfig
+        from .dsp.engine import detect_recording
+        from .receiver.profile import load_profile
+        r = detect_recording(SigMFRecording.open(a.recording), DetectorConfig(min_snr_db=a.min_snr, edge_snr_db=min(3.0, a.min_snr / 2)),
+                             a.nfft, load_profile(DATA_DIR / "receiver"))
+        c = r["coverage"]
+        print(f"{r['name']}: {r['duration_s']:.2f} s, {c['examined_pct']:g} % of the samples examined, "
+              f"{100 * c['clipped_out'] / max(1, c['received']):.2f} % in clipped blocks, {len(r['breaks'])} breaks, {r['cost_s']} s")
+        for t in r["tracks"]:
+            print(f"  {t['f_center_hz'] / 1e6:11.4f} MHz  {t['bandwidth_hz'] / 1e3:8.1f} kHz  {t['max_snr_db']:5.1f} dB  "
+                  f"{'spur ' if t['spur'] else ''}present {t['n_present']}x, first {t['present_s'][0][0] if t['present_s'] else '-'} s")
+        if a.json:
+            Path(a.json).write_text(_json.dumps(r, indent=1))
     elif a.cmd == "synth":
         from .synth import write_am, write_scene, write_wifi
         if a.scene == "wifi":
@@ -118,6 +140,9 @@ def main() -> None:
                 from .ml import classify
                 classify.USE_CHECKS = False
             ie.run(a.name, real=not a.no_real, guard=not a.no_guard)
+    elif a.cmd == "ml-preprocess-eval":
+        from .ml.preprocess_eval import main as preprocess_main
+        preprocess_main()
     elif a.cmd == "ml-ood-fit":
         from .ml import ood
         from .ml.classify import MODEL_NAME, load_model

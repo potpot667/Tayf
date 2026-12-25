@@ -80,6 +80,29 @@ class OODGuard:
         t = float(self.thr[self._i[cls]])
         return {"class": cls, "distance": round(d, 3), "threshold": round(t, 3), "ok": d <= t, "checked": True}
 
+    def distances(self, F: np.ndarray, cls: str) -> dict:
+        """Both distances of the valid windows F to `cls`, side by side; nothing is decided here.
+
+        absolute  median over windows of d(cls) = Mahalanobis distance / the 95th percentile of the class's
+                  own training windows. 1.0 is that percentile by construction, not a tuned limit. Answers "does it
+                  look like the training data?". Real signals are often > 1 (synthetic-to-real gap).
+        relative  median over windows of d(cls) / d(closest other class), and the limit check() uses.
+                  Answers "is it clearly nearer this class than another?".
+        per_class median absolute distance to every class.
+        They can disagree both ways, so neither replaces the other. The decision uses the relative one (unchanged)."""
+        if cls not in self._i or len(F) == 0:
+            return {"class": cls, "available": False}
+        d = {c: self.window_distance(F, c) for c in self.classes}
+        med = {c: float(np.median(v)) for c, v in d.items()}
+        others = sorted((c for c in self.classes if c != cls), key=med.get)
+        chk = self.check(F, cls)
+        return {"class": cls, "available": True, "windows": int(len(F)),
+                "absolute": {"value": round(med[cls], 3), "reference": 1.0, "inside": med[cls] <= 1.0,
+                             "windows_inside_pct": round(100 * float(np.mean(d[cls] <= 1.0)), 1), "used_for_decision": False},
+                "relative": {"value": chk["distance"], "limit": chk["threshold"], "within_limit": chk["ok"],
+                             "nearest_other": others[0] if others else None, "used_for_decision": True},
+                "per_class": {c: round(v, 3) for c, v in sorted(med.items(), key=lambda kv: kv[1])}}
+
     def save(self, path: Path, meta: dict | None = None):
         np.savez(path, classes=np.array(self.classes), features=np.array(self.features), mu0=self.mu0, sd0=self.sd0,
                  loc=self.loc, prec=self.prec, wq=self.wq, thr=self.thr)

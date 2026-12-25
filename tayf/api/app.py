@@ -15,12 +15,13 @@ from pathlib import Path
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from ..core.models import ReceiverSettings, SpectrumFrame
 from ..core.sigmf_io import DATATYPES, SigMFRecording, import_raw
+from ..ml.outcome import ProcessingError
 from ..session.manager import SessionManager
 from ..sources.radio import FREQ_RANGE, LNA_STEPS, SAMPLE_RATES, VGA_STEPS, find_hackrf
 from ..sources.sweep import BIN_WIDTHS
@@ -284,6 +285,7 @@ def create_app(data_dir: str | Path = DATA_DIR) -> FastAPI:
             manager.open_recording(body.recording_id)
         except KeyError as e:
             raise HTTPException(404, str(e))
+        manager.start_offline_detection()       # the whole file, independent of playback
         return manager.status()
 
     @app.get("/api/devices")
@@ -374,6 +376,8 @@ def create_app(data_dir: str | Path = DATA_DIR) -> FastAPI:
     def inspect(body: InspectIn):
         try:
             return manager.inspect(body.track, body.f_hz, body.bw_hz, body.seconds, body.save)
+        except ProcessingError as e:            # a failed step, not a statement about the signal
+            return JSONResponse({"detail": str(e), "outcome": e.outcome()}, 409 if e.stage == "capture" else 500)
         except KeyError as e:
             raise HTTPException(404, str(e).strip("'"))
         except ValueError as e:
@@ -439,6 +443,19 @@ def create_app(data_dir: str | Path = DATA_DIR) -> FastAPI:
     @app.get("/api/session/detections")
     def detections():
         return manager.detections()
+
+    @app.get("/api/session/detections/offline")
+    def offline_detections():
+        """The complete search of the open recording: progress, coverage and every signal found."""
+        return manager.offline_status(tracks=True)
+
+    @app.post("/api/session/detections/offline")
+    def start_offline_detections():
+        """Search it again (e.g. after changing the detector's minimum SNR)."""
+        try:
+            return manager.start_offline_detection()
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
 
     @app.get("/api/session/overview")
     def overview(rows: int = 300, nfft: int = 1024):

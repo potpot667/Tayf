@@ -199,10 +199,18 @@ class Layout:
                               "bursts": b.get("count"), "burst_unit": b.get("unit"), "burst_ms": b.get("length_ms"),
                               "period_ms": b.get("period_ms"),
                               "hints": [h.get("name") if isinstance(h, dict) else str(h) for h in r.get("hints") or []]},
+            # the filtered channel cannot show clipping or lost samples any more: keep the capture's own record
+            **({"tayf:acquisition": r["acquisition"], "tayf:preprocessing": r.get("preprocessing")} if r.get("acquisition") else {}),
             "core:description": f"Tayf capture #{oid}: {(r.get('f_center_hz') or 0) / 1e6:.4f} MHz, "
                                 f"OBW {(r.get('obw_hz') or 0) / 1e3:.1f} kHz, SNR {r.get('snr_db') or 0:.1f} dB"
                                 + (f" (session {sid})" if sid else ""),
         })
+        q = r.get("acquisition")
+        if q and q["continuity"] == "unknown":
+            g.pop("tayf:discontinuities", None)
+        elif q:
+            g["tayf:discontinuities"] = [{"sample": int(d["t_ms"] / 1e3 * g["core:sample_rate"]), "kind": d["kind"], "lost": d["lost"]}
+                                         for d in q["discontinuities"]]
         Path(meta_path).write_text(json.dumps(meta, indent=2))
 
     # ------------------------------------------------------------ finding files

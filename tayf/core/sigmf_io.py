@@ -140,7 +140,7 @@ class SigMFWriter:
         self.start_time = start_time or utc_now()
         self.description = description
         self.n_samples = 0
-        self.extra_global: dict = {}
+        self.extra_global: dict = {"tayf:discontinuities": []}      # present and empty = checked, none
         self.captures: list[dict] = []
         self._f = open(self.data_path, "wb")
         self.new_capture(0, settings)
@@ -269,6 +269,25 @@ class SigMFRecording:
                 freq = float(cap["core:frequency"])
         return freq
 
+    @property
+    def raw_adc(self) -> bool:
+        """ADC samples (integer file) rather than an already filtered channel (cf32)."""
+        return self.datatype in ("ci8", "cu8", "ci16_le")
+
+    def discontinuities(self, start: int = 0, end: int | None = None) -> list[dict]:
+        """Known breaks with start < sample < end, positions counted from `start`: lost samples (written
+        by the live recorder) and changes of frequency or gain (SigMF capture segments)."""
+        end = self.n_samples if end is None else end
+        out = [dict(d) for d in self.meta["global"].get("tayf:discontinuities") or []]
+        out += [{"sample": int(c.get("core:sample_start", 0)), "kind": "setting change", "lost": None}
+                for c in self.meta.get("captures", [])[1:]]
+        return [{**d, "sample": d["sample"] - start} for d in sorted(out, key=lambda d: d["sample"]) if start < d["sample"] < end]
+
+    def segments(self) -> list[tuple[int, int]]:
+        """(start, end) of every stretch without a known break; together they cover the whole file."""
+        cuts = sorted({0, self.n_samples, *(d["sample"] for d in self.discontinuities())})
+        return [(a, b) for a, b in zip(cuts[:-1], cuts[1:]) if b > a]
+
     def read(self, start: int, count: int) -> IQBlock:
         """Read `count` samples from sample index `start` (clipped to the file)."""
         start = max(0, min(int(start), self.n_samples))
@@ -280,7 +299,10 @@ class SigMFRecording:
         s = self.settings
         return IQBlock(to_complex(np.asarray(raw), self.datatype), s.sample_rate_hz,
                        self.frequency_at(start),
-                       self.start_time + timedelta(seconds=start / s.sample_rate_hz), start)
+                       self.start_time + timedelta(seconds=start / s.sample_rate_hz), start,
+                       gaps=self.discontinuities(start, start + count), raw_adc=self.raw_adc,
+                       gaps_known="tayf:discontinuities" in self.meta["global"],
+                       inherited_quality=self.meta["global"].get("tayf:acquisition"))
 
     def blocks(self, block_size: int, start: int = 0) -> Iterator[IQBlock]:
         pos = start

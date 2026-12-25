@@ -35,6 +35,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..dsp.preprocess import CLASSIFIER_V1, cut
 from ..paths import ML_DIR
 from . import signal_level as sl
 from . import ood as ood_mod
@@ -72,23 +73,7 @@ def channel(x: np.ndarray, fs: float, offset_hz: float, fs_out: float, notch_off
     cut, no taper), fast: the capture is cut to an FFT-friendly length, the channel length is a
     fast length >= SNIPPET_LEN, and receiver lines (notch_offsets, relative to the channel centre)
     are replaced by noise in the same spectrum (sl.notch_lines, without a second FFT)."""
-    from scipy import fft as sfft
-    n = sfft.prev_fast_len(len(x))
-    m = sfft.next_fast_len(max(sl.SNIPPET_LEN, int(round(n * fs_out / fs))))
-    m = min(m, n)
-    X = sfft.fft(x[:n].astype(np.complex64), workers=-1)
-    k0 = int(round(offset_hz / fs * n))
-    Y = X[(k0 + np.arange(-(m // 2), m - m // 2)) % n]          # centred spectrum of the channel
-    df = fs / n
-    f = (np.arange(m) - m // 2) * df
-    rng = np.random.default_rng(seed)
-    for off in notch_offsets:
-        d = np.abs(f - off)
-        hit, ring = d <= half_hz, (d > half_hz) & (d <= 4 * half_hz)
-        if hit.any() and ring.any():
-            Y[hit] = np.sqrt(np.mean(np.abs(Y[ring]) ** 2)) * np.exp(2j * np.pi * rng.random(hit.sum()))
-    y = sfft.ifft(sfft.ifftshift(Y), workers=-1) * (m / n)
-    return y.astype(np.complex64), fs * m / n
+    return cut(x, fs, offset_hz, CLASSIFIER_V1, fs_out=fs_out, notch_offsets=notch_offsets, notch_half_hz=half_hz, seed=seed)
 
 
 STATUSES = ("verified", "identified", "family", "unknown", "rule", "no_signal", "refused", "unavailable", "error", "off")
@@ -99,20 +84,25 @@ def _result(decision: str | None, basis: str, evidence: str, status: str, **kw) 
            "confidence": None, "agreement": None, "runner_up": None, "runner_up_conf": None, "votes": {},
            "mean_proba": {}, "n_windows": 0, "n_valid": 0, "window_mode": None, "oversampling": None,
            "families": [], "level": None, "mod_family": None, "family_conf": None, "family_agreement": None,
-           "ood": None, "checks": [], "verified": [], "ms": {}}
+           "ood": None, "checks": [], "verified": [], "ms": {},
+           "reason": None, "distances": None, "windows": [], "preprocessing": None, "estimate": None}
     out.update(kw)
     return out
 
 
 def classify_capture(x: np.ndarray, fs: float, fc: float, f_center_hz: float, obw_hz: float,
                      signal_found: bool = True, noise_like: bool = False, profile: dict | None = None,
-                     model=None, raw_lo: bool = True, width_hz: float | None = None, checks: bool | None = None) -> dict:
+                     model=None, raw_lo: bool = True, width_hz: float | None = None, checks: bool | None = None,
+                     active: tuple | None = None) -> dict:
     """The ML / rule estimate (_estimate), then the independent checks (_apply_checks): a check that
-    passes outranks the estimate; a check that fails changes nothing."""
+    passes outranks the estimate; a check that fails changes nothing. `estimate` keeps the answer from
+    before the checks, so the two are never confused. active = the selected signal's own activity,
+    (slot length in s, bool per slot), to place each check's evidence against it (dsp.evidence)."""
     res = _estimate(x, fs, fc, f_center_hz, obw_hz, signal_found, noise_like, profile, model, raw_lo, width_hz)
+    res["estimate"] = {k: res[k] for k in ("decision", "status", "basis", "evidence", "reason")}
     if (USE_CHECKS if checks is None else checks) and signal_found and obw_hz and obw_hz > 0:
         obw = min(obw_hz, width_hz) if width_hz else obw_hz
-        res = _apply_checks(res, x, fs, fc, f_center_hz, obw)
+        res = _apply_checks(res, x, fs, fc, f_center_hz, obw, active)
     return res
 
 
@@ -126,7 +116,7 @@ def _estimate(x: np.ndarray, fs: float, fc: float, f_center_hz: float, obw_hz: f
     the analysed band inflates the 99 % OBW; the user's selection is what is to be classified)."""
     t0 = time.perf_counter()
     if not signal_found or not obw_hz or obw_hz <= 0:
-        return _result(sl.UNKNOWN, "no reliable signal found by the Inspector", "none", "no_signal")
+        return _result(sl.UNKNOWN, "no reliable signal found by the Inspector", "none", "no_signal", reason="not_present")
     if width_hz:
         obw_hz = min(obw_hz, width_hz)
     over = fs / obw_hz                                   # best channel ratio the capture allows
@@ -138,20 +128,20 @@ def _estimate(x: np.ndarray, fs: float, fc: float, f_center_hz: float, obw_hz: f
                     for f in families_for("OFDM", f_center_hz, obw_hz)]
             return _result(NOISE_LIKE_WIDEBAND, f"rule: noise-like wideband signal (Inspector), {obw_hz / 1e6:.1f} MHz "
                                                 f"wide (OFDM or DSSS); too wide for the ML model at this sample rate "
-                                                f"({over:.1f}x)", "rule", "rule", oversampling=round(over, 2), families=fams)
+                                                f"({over:.1f}x)", "rule", "rule", oversampling=round(over, 2), families=fams, reason="out_of_spec")
         return _result(sl.UNKNOWN, f"out of spec: the capture is only {over:.1f}x the signal width "
-                                   f"(the model needs >= {sl.MIN_OVERSAMPLING:.0f}x)", "none", "refused", oversampling=round(over, 2))
+                                   f"(the model needs >= {sl.MIN_OVERSAMPLING:.0f}x)", "none", "refused", oversampling=round(over, 2), reason="out_of_spec")
     ratio = min(CHANNEL_RATIO, over)
     half = ratio * obw_hz / 2
     if raw_lo and abs(f_center_hz - fc) < half + LO_GUARD_FRAC * fs:
         return _result(sl.UNKNOWN, "the signal's channel contains the LO (HackRF DC spike): tune "
                                    f"{(half + LO_GUARD_FRAC * fs) / 1e3:.0f} kHz or more away and inspect again", "none", "refused",
-                       oversampling=round(ratio, 2))
+                       oversampling=round(ratio, 2), reason="lo_in_channel")
     own = model is None
     model = model if model is not None else load_model()
     guard = ood_mod.load(MODEL_NAME) if own and USE_GUARD else None
     if model is None:
-        return _result(sl.UNKNOWN, f"model file missing ({MODEL_PATH.name})", "none", "unavailable")
+        return _result(sl.UNKNOWN, f"model file missing ({MODEL_PATH.name})", "none", "unavailable", reason="no_model")
     fs_out = ratio * obw_hz
     # at least MAX_CAPTURE_S, longer for narrow signals (a window of a 3 kHz signal is ~0.3 s), at most
     # what 32 windows need and MAX_SAMPLES
@@ -178,25 +168,34 @@ def _estimate(x: np.ndarray, fs: float, fc: float, f_center_hz: float, obw_hz: f
                    runner_up_conf=d["runner_up_conf"], votes=d["votes"], n_windows=d["n_windows"], n_valid=d["n_valid"],
                    model_top=d["model_top"], window_mode=mode, oversampling=round(fsc / obw_hz, 2),
                    lines_notched_hz=lines, families=fams, level=d["level"], mod_family=d["family"],
-                   family_conf=d["family_conf"], family_agreement=d["family_agreement"], ood=d["ood"], ms=ms)
+                   family_conf=d["family_conf"], family_agreement=d["family_agreement"], ood=d["ood"], ms=ms,
+                   reason=d["reason"], distances=d["distances"], windows=d["per_window"],
+                   preprocessing={"channel": CLASSIFIER_V1.id, "rate_hz": round(fsc, 3), "samples": int(len(y)),
+                                  "capture_s": round(len(x) / fs, 4), "lines_replaced_hz": lines, "window": sl.SNIPPET_LEN})
 
 
 # ------------------------------------------------------------------ independent checks (step 4)
 VERIFIED_NAMES = {("OFDM",): "OFDM", ("DSSS",): "DSSS (802.11b)", ("DSSS", "OFDM"): "OFDM + DSSS", ("GFSK",): "GFSK"}
 
 
-def _apply_checks(res: dict, x, fs, fc, f_center_hz, obw_hz) -> dict:
+def _apply_checks(res: dict, x, fs, fc, f_center_hz, obw_hz, active=None) -> dict:
+    from ..dsp import evidence as ev
     from ..dsp import verify as vf
     from .labels import mod_family
     t0 = time.perf_counter()
     off = f_center_hz - fc
     checks = []
-    try:
-        checks.append(vf.ofdm_cyclic_prefix(x, fs, off, obw_hz))
-        checks.append(vf.dsss_barker(x, fs, off, obw_hz))
-        checks.append(vf.ble_identity(x, fs, fc, f_center_hz))
-    except Exception as e:                                   # a check must never break the estimate
-        checks.append({"check": "checks", "result": "inconclusive", "value": None, "evidence": f"check failed: {e}"})
+    for name, run in (("OFDM cyclic prefix", lambda: vf.ofdm_cyclic_prefix(x, fs, off, obw_hz)),
+                      ("DSSS Barker code", lambda: vf.dsss_barker(x, fs, off, obw_hz)),
+                      ("BLE decode", lambda: vf.ble_identity(x, fs, fc, f_center_hz))):
+        try:
+            checks.append(run())
+        except Exception as e:                               # a check that crashes says nothing, and stops no other
+            checks.append({"check": name, "result": "inconclusive", "value": None, "evidence": f"check failed: {e}", "error": str(e)})
+    for c in checks:                                         # where the evidence lies, against the selected signal
+        if c.get("where"):
+            c["where"] = ev.to_absolute(c["where"], fc)
+            c["association"] = ev.associate(c["where"], f_center_hz, obw_hz, active)
     passed = {c["check"] for c in checks if c["result"] == "pass"}
     proves = {"OFDM cyclic prefix": "OFDM", "DSSS Barker code": "DSSS", "BLE decode": "GFSK"}
     proved = sorted({proves[c] for c in passed if c in proves})
@@ -206,7 +205,7 @@ def _apply_checks(res: dict, x, fs, fc, f_center_hz, obw_hz) -> dict:
             y, fsc = channel(x[:int(min(MAX_SAMPLES, fs * 1.0))], fs, off, CHANNEL_RATIO * obw_hz)
             checks.append(vf.fsk_index(y, fsc))
         except Exception as e:
-            checks.append({"check": "FSK index", "result": "inconclusive", "value": None, "evidence": f"failed: {e}"})
+            checks.append({"check": "FSK index", "result": "inconclusive", "value": None, "evidence": f"failed: {e}", "error": str(e)})
     res = dict(res)
     res["checks"] = checks
     res.setdefault("ms", {})["checks_ms"] = round((time.perf_counter() - t0) * 1e3, 1)

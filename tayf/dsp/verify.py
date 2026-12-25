@@ -31,11 +31,14 @@ from fractions import Fraction
 
 import numpy as np
 
+from . import evidence as ev
+
 MAX_S = 0.5                       # of the capture used per check
 # useful-symbol lengths (seconds) of common OFDM systems
 OFDM_NUMEROLOGIES = {"Wi-Fi 802.11a/g/n/ac": 3.2e-6, "Wi-Fi 6 (802.11ax) data": 12.8e-6,
                      "LTE / 5G NR 15 kHz": 1 / 15e3, "DVB-T 2k": 224e-6, "DVB-T 8k": 896e-6}
 CP_MIN_Z = 8.0                    # correlation at the symbol lag vs the spread of the neighbouring lags
+CP_BLOCK_S = 1e-3                 # time resolution when the prefix is located
 CP_MIN_RHO = 0.01                 # and at least 1 % of the signal power (a fingerprint, not a rounding error)
 BARKER = np.array([1, -1, 1, 1, -1, 1, 1, 1, -1, -1, -1], float)
 CHIP_RATE = 11e6
@@ -47,8 +50,45 @@ FSK_MIN_LINE = 20.0               # a symbol-clock line this clear is reported (
 BLE_ADV_MHZ = {37: 2402.0, 38: 2426.0, 39: 2480.0}
 
 
-def _out(check, result, value=None, evidence=""):
-    return {"check": check, "result": result, "value": value, "evidence": evidence}
+def _out(check, result, value=None, evidence="", where=None):
+    """where: the frequency band and the times the evidence was found at (tayf.dsp.evidence)."""
+    return {"check": check, "result": result, "value": value, "evidence": evidence, "where": where}
+
+
+def _cp_where(y: np.ndarray, P: np.ndarray, fs: float, offset_hz: float, bw_hz: float, lag: int) -> dict:
+    """Locate a cyclic prefix found at `lag`.
+    Time: rho_b = |sum y[n+lag] y*[n]| / sum |y[n]|^2 over 1 ms blocks. Without a prefix rho_b is about
+    1 / sqrt(bw T) (bw T independent samples), so a block counts from max(CP_MIN_RHO, 5 / sqrt(bw T)).
+    Frequency: the same test as for the whole band in 8 Hann-shaped sub-bands. R_b = IFFT(P x sub-band);
+    only lags up to 2 x lag are needed, so P is first averaged to 16 x lag bins."""
+    L = max(4 * lag, int(CP_BLOCK_S * fs))
+    nb = max(1, (len(y) - lag) // L)
+    rho = np.empty(nb)
+    for i in range(nb):
+        a = y[i * L:(i + 1) * L + lag]
+        rho[i] = abs(np.vdot(a[:-lag], a[lag:])) / (float(np.sum(np.abs(a[:-lag]) ** 2)) + 1e-30)
+    lim = max(CP_MIN_RHO, 5 / np.sqrt(bw_hz * L / fs))
+    t_iv = [[i * L / fs, (i + 1) * L / fs] for i in np.flatnonzero(rho >= lim)]
+    r = max(1, len(P) // (16 * lag))
+    nc = len(P) // r
+    Pc = np.fft.fftshift(P)[:nc * r].reshape(nc, r).mean(1)
+    f = (np.arange(nc) + 0.5) * fs / nc - fs / 2
+    w = bw_hz / 4.5                                         # 8 half-overlapping Hann bands fill bw_hz
+    hits = []
+    for k in range(8):
+        c = -bw_hz / 2 + w / 2 * (k + 1)
+        win = np.where(np.abs(f - c) < w / 2, 0.5 + 0.5 * np.cos(2 * np.pi * (f - c) / w), 0.0)
+        R = np.abs(np.fft.ifft(np.fft.ifftshift(Pc * win)))
+        ref = np.r_[R[max(1, lag // 2):lag - 3], R[lag + 4:2 * lag - 3]]
+        med = np.median(ref)
+        mad = np.median(np.abs(ref - med)) * 1.4826 + 1e-30
+        pk = R[lag - 1:lag + 2].max()
+        if (pk - med) / mad >= CP_MIN_Z and pk / (R[0] + 1e-30) >= CP_MIN_RHO:
+            hits.append([c - w / 4, c + w / 4])
+    lo, hi = (min(h[0] for h in hits), max(h[1] for h in hits)) if hits else (-bw_hz / 2, bw_hz / 2)
+    return ev.where(offset_hz + lo, offset_hz + hi, t_iv, len(y) / fs,
+                    f"prefix found in {len(hits)} of 8 sub-bands" if hits else "whole analysed band (too weak per sub-band)",
+                    f"{len(t_iv)} of {nb} blocks of {1e3 * L / fs:g} ms with the prefix")
 
 
 def _baseband(x: np.ndarray, fs: float, offset_hz: float, bw_hz: float | None = None, max_s: float = MAX_S) -> np.ndarray:
@@ -96,10 +136,11 @@ def ofdm_cyclic_prefix(x: np.ndarray, fs: float, offset_hz: float, bw_hz: float)
     if best is None:
         return _out("OFDM cyclic prefix", "not_applicable", evidence="capture too short for the symbol lengths checked")
     ok = best["z"] >= CP_MIN_Z and best["rho"] >= CP_MIN_RHO and best["z_at_2x"] < best["z"] / 2
-    ev = (f"self-correlation at {best['lag_us']} us ({best['system']} symbol): {best['z']:.0f} sigma over the "
+    text = (f"self-correlation at {best['lag_us']} us ({best['system']} symbol): {best['z']:.0f} sigma over the "
           f"neighbouring lags, {100 * best['rho']:.1f} % of the power"
           + ("" if best["z_at_2x"] < best["z"] / 2 else f"; repeats at twice the lag ({best['z_at_2x']:.0f} sigma): periodic, not a prefix"))
-    return _out("OFDM cyclic prefix", "pass" if ok else "fail", best, ev)
+    where = _cp_where(y, P, fs, offset_hz, bw_hz, int(round(best["lag_us"] * 1e-6 * fs))) if ok else None
+    return _out("OFDM cyclic prefix", "pass" if ok else "fail", best, text, where)
 
 
 def _resample(y: np.ndarray, fs: float, fs_out: float) -> np.ndarray:
@@ -124,7 +165,8 @@ def dsss_barker(x: np.ndarray, fs: float, offset_hz: float, bw_hz: float) -> dic
     h = np.zeros(2 * len(c) - 1, np.complex64)
     h[::2] = c[::-1]
     from scipy.signal import oaconvolve
-    e = np.abs(oaconvolve(d, h, mode="valid")) ** 2
+    mf = oaconvolve(d, h, mode="valid")
+    e = np.abs(mf) ** 2
     per, blk = 22, 22 * 500                                  # 1 us = 22 samples; blocks of 500 symbols
     nb = len(e) // blk
     if nb < BARKER_MIN_BLOCKS:
@@ -138,17 +180,29 @@ def dsss_barker(x: np.ndarray, fs: float, offset_hz: float, bw_hz: float) -> dic
     folds = E[active].reshape(active.sum(), -1, per).sum(1)
     ratio = folds.max(1) / folds.mean(1)
     hits = int((ratio >= BARKER_MIN_PEAK).sum())
+    where = None
+    if hits:
+        # Within a symbol the data bit multiplies every chip alike and cancels in y[n] y*[n-2]; what is
+        # left at the peak is exp(j 2 pi df / 11 MHz): the carrier's offset df (unambiguous within +-5.5 MHz)
+        blocks = np.flatnonzero(active)[ratio >= BARKER_MIN_PEAK]
+        acc = sum(mf[b * blk:(b + 1) * blk].reshape(-1, per)[:, k].sum()
+                  for b, k in zip(blocks, folds[ratio >= BARKER_MIN_PEAK].argmax(1)))
+        df = float(np.angle(acc) / (2 * np.pi) * CHIP_RATE)
+        tb = blk / (2 * CHIP_RATE)
+        where = ev.where(offset_hz + df - CHIP_RATE, offset_hz + df + CHIP_RATE, [[b * tb, (b + 1) * tb] for b in blocks],
+                         len(d) / (2 * CHIP_RATE), "carrier from the chip-to-chip phase; +-11 MHz is the nominal 802.11b width",
+                         f"{hits} blocks of {1e3 * tb:g} ms with the code")
     share = hits / max(1, int(active.sum()))
     val = {"barker_blocks": hits, "active_blocks": int(active.sum()), "share": round(share, 3),
            "peak_over_mean": round(float(np.median(ratio[ratio >= BARKER_MIN_PEAK])) if hits else float(np.median(ratio)), 2)}
     if hits >= BARKER_MIN_BLOCKS and share >= BARKER_MIN_SHARE:
         return _out("DSSS Barker code", "pass", val,
                     f"Barker matched filter: {hits} of {int(active.sum())} active 0.5 ms blocks ({100 * share:.0f} %) peak at "
-                    f"one spot per 1 us symbol ({val['peak_over_mean']:.1f}x the mean; noise or OFDM ~1.1x)")
+                    f"one spot per 1 us symbol ({val['peak_over_mean']:.1f}x the mean; noise or OFDM ~1.1x)", where)
     if hits >= BARKER_MIN_BLOCKS:
         return _out("DSSS Barker code", "present", val,
                     f"802.11b DSSS packets also on the channel ({hits} of {int(active.sum())} active blocks, {100 * share:.0f} %): "
-                    f"other transmitters (e.g. access-point beacons), not the main signal")
+                    f"other transmitters (e.g. access-point beacons), not the main signal", where)
     return _out("DSSS Barker code", "fail", val, f"no Barker-coded symbols ({hits} of {int(active.sum())} active blocks)")
 
 
@@ -205,10 +259,22 @@ def ble_identity(x: np.ndarray, fs: float, fc: float, f_center_hz: float) -> dic
     if not good:
         return _out("BLE decode", "fail", {"packets_crc_ok": 0, "sync_hits": len(pk)},
                     f"no BLE advertising packet with a valid CRC on channel {ch} ({len(pk)} sync hits)")
-    devs = {}
+    devs, per = {}, {}
+    d = np.angle(y[1:] * np.conj(y[:-1])) * SPS * 1e6 / (2 * np.pi)
+    iv = []
     for p in good:
         devs.setdefault(p["adva"], p["name"])
+        a, b = p["sample"], min(len(d), p["sample"] + (p["bits"] - 8) * SPS)      # sync found after the 8-bit preamble
+        iv.append([max(0.0, p["t_s"] - 8e-6), p["t_s"] + (p["bits"] - 8) * 1e-6])
+        lo10, hi90 = np.percentile(d[a:b], [10, 90])
+        per.setdefault(p["adva"], []).append(((lo10 + hi90) / 2, 10 * np.log10(np.mean(np.abs(y[a:b]) ** 2) + 1e-30)))
+    base = BLE_ADV_MHZ[ch] * 1e6 - fc
+    dev = {a: {"packets": len(v), "f_hz": round(fc + base + float(np.median([q[0] for q in v])), 0),
+               "level_dbfs": round(float(np.median([q[1] for q in v])), 1)} for a, v in per.items()}
+    f0 = base + float(np.median([q[0] for v in per.values() for q in v]))
+    where = ev.where(f0 - 0.5e6, f0 + 0.5e6, iv, len(y) / (SPS * 1e6), "middle of the two FSK levels in the decoded packets; +-0.5 MHz is 1 Mb/s GFSK",
+                     "start and length of every decoded packet")
     who = ", ".join(f"{a}" + (f" ({n})" if n else "") for a, n in list(devs.items())[:4])
-    return _out("BLE decode", "pass", {"channel": ch, "packets_crc_ok": len(good), "devices": [{"adva": a, "name": n} for a, n in devs.items()]},
-                f"{len(good)} advertising packets with valid CRC-24 on channel {ch}: {who}")
+    return _out("BLE decode", "pass", {"channel": ch, "packets_crc_ok": len(good), "devices": [{"adva": a, "name": n, **dev[a]} for a, n in devs.items()]},
+                f"{len(good)} advertising packets with valid CRC-24 on channel {ch}: {who}", where)
 

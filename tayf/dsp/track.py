@@ -13,6 +13,11 @@ Flicker is handled with counts, not single frames:
     the history (decision D7: a light summary of every candidate is saved).
 Frames where the track's frequency is outside the span (after a retune) do not
 count as misses.
+
+Weaker neighbours. A piece >= 6 dB weaker beside a stronger signal is either a fragment of it (an FM station
+whose edge dips for a moment) or another station. Both look alike in one spectrum, so time decides: the
+piece is followed as a candidate, reported as part of the stronger signal, and becomes its own track once
+it has been there, at its own place, in NEIGHBOUR_M of NEIGHBOUR_N steps.
 """
 from __future__ import annotations
 
@@ -24,7 +29,10 @@ from .detect import Detection
 CONFIRM_M, CONFIRM_N = 3, 5
 CLOSE_AFTER_S = 5.0
 EMA = 0.2                           # smoothing of the reported centre and edges
-FRAGMENT_DB = 6.0                   # a piece this much weaker than an overlapping signal is part of it
+FRAGMENT_DB = 6.0                   # a piece this much weaker than an overlapping signal may be part of it ...
+NEIGHBOUR_M, NEIGHBOUR_N = 8, 10    # ... unless it keeps its own peak in 8 of 10 steps: then it is a neighbour
+                                    # (more than the 6 steps a single event stays in the 0.3 s peak-hold)
+SLIVER = 0.1                        # a piece of a wide signal narrower than this share of it is only a scrap
 
 
 @dataclass
@@ -46,6 +54,7 @@ class Track:
     in_view: int = 1                # frames in which its frequency was in view
     recent: deque = field(default_factory=lambda: deque([True], maxlen=CONFIRM_N))
     present: bool = True            # detected in the latest frame
+    beside: int | None = None       # candidate neighbour: the stronger track it is reported under until confirmed
 
     @property
     def duty(self) -> float:
@@ -73,8 +82,9 @@ def _same(t: Track, d: Detection) -> bool:
 
 
 class Tracker:
-    def __init__(self, close_after_s: float = CLOSE_AFTER_S):
+    def __init__(self, close_after_s: float = CLOSE_AFTER_S, keep_neighbours: bool = True):
         self.close_after_s = close_after_s
+        self.keep_neighbours = keep_neighbours      # False: weaker neighbours are always absorbed (before 2026-12-25)
         self.tracks: dict[int, Track] = {}
         self.closed: list[dict] = []        # summaries of closed confirmed tracks, not yet saved
         self._next_id = 1
@@ -99,15 +109,21 @@ class Tracker:
             # A piece of similar strength is a neighbour and gets its own track.
             frag = [tr for tr in self.tracks.values() if tr.id in matched and d.snr_db < tr.snr_db - FRAGMENT_DB
                     and abs(d.f_center_hz - tr.f_center_hz) <= 0.75 * tr.max_bandwidth_hz + d.bandwidth_hz / 2]
-            if not free and frag:
+            # A thin sliver of a wide signal (a scrap of the DC gap in its middle) is no neighbour either.
+            sliver = d.wide and frag and d.bandwidth_hz < SLIVER * max(tr.bandwidth_hz for tr in frag)
+            if not free and frag and (sliver or not self.keep_neighbours):
                 out.append((d, frag[0].id))
                 continue
-            tr = min(free, key=lambda tr: abs(tr.f_center_hz - d.f_center_hz)) if free else None
+            # established tracks first: a candidate neighbour must not take over the signal beside it
+            tr = min(free, key=lambda tr: (not tr.confirmed and tr.beside is not None,
+                                           abs(tr.f_center_hz - d.f_center_hz))) if free else None
             if tr is None:
                 tr = Track(self._next_id, d.f_lo_hz, d.f_hi_hz, d.f_center_hz, d.bandwidth_hz, d.bandwidth_hz,
                            d.snr_db, d.snr_db, d.peak_dbfs, t, t, spur=d.spur)
                 self._next_id += 1
                 self.tracks[tr.id] = tr
+                if frag:
+                    tr.beside, tr.recent = frag[0].id, deque([True], maxlen=NEIGHBOUR_N)
             else:
                 tr.hits += 1
                 tr.in_view += 1
@@ -123,7 +139,7 @@ class Tracker:
                 tr.spur = tr.spur or d.spur
             tr.present = True
             matched.add(tr.id)
-            out.append((d, tr.id))
+            out.append((d, tr.beside if tr.beside is not None and not self._ready(tr) and tr.beside in self.tracks else tr.id))
         lo, hi = span
         for tr in list(self.tracks.values()):
             if tr.id in matched:
@@ -134,13 +150,19 @@ class Tracker:
                 tr.recent.append(False)
             else:
                 tr.present = False                     # out of view: no evidence either way
-            if not tr.confirmed and sum(tr.recent) >= CONFIRM_M:
+            if not tr.confirmed and self._ready(tr):
                 tr.confirmed = True
-            if not tr.confirmed and len(tr.recent) == CONFIRM_N and sum(tr.recent) < CONFIRM_M:
+            need, of = (CONFIRM_M, CONFIRM_N) if tr.beside is None else (NEIGHBOUR_M, NEIGHBOUR_N)
+            if not tr.confirmed and len(tr.recent) == of and sum(tr.recent) < need:
                 del self.tracks[tr.id]                 # a blip that never confirmed
             elif t - tr.last_seen > self.close_after_s:
                 self._close(tr)
         return out
+
+    @staticmethod
+    def _ready(tr: Track) -> bool:
+        """Seen often enough to be reported as a signal of its own."""
+        return tr.confirmed or sum(tr.recent) >= (CONFIRM_M if tr.beside is None else NEIGHBOUR_M)
 
     def _close(self, tr: Track) -> None:
         del self.tracks[tr.id]

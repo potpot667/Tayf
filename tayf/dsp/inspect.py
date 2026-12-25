@@ -27,13 +27,14 @@ from scipy import fft as sp_fft
 from scipy import ndimage
 
 from .detect import fcme, threshold_factor
+from .preprocess import INSPECTOR_V1, cut
 from scipy import signal as sps
 
 OTHER_MIN_DB = 6.0              # a neighbour in the channel must stand this far over the noise
 OTHER_MAX_BELOW_DB = 30.0       # ... and be within this of our signal's peak (else: our own sidelobes)
 AM_MIN_CARRIER = 0.25           # AM check: share of power in the carrier line ...
 AM_MIN_DEPTH = 0.1              # ... and envelope swing (sine-equivalent depth)
-MIN_CHANNEL_HZ = 20e3           # narrowest channel kept (tones, narrow bursts)
+MIN_CHANNEL_HZ = INSPECTOR_V1.min_width_hz  # narrowest channel kept (tones, narrow bursts)
 ON_DB, OFF_DB = 6.0, 3.0        # burst detection on the envelope (over the noise)
 ENV_WIN = 4                     # envelope smoothing (channel samples; the channel is >= 3x the signal's width)
 MIN_RUN = 3                     # bursts or gaps shorter than this many samples are noise
@@ -171,17 +172,7 @@ def channelize(x: np.ndarray, fs: float, offset_hz: float, width_hz: float) -> t
     the signal (that is the shift), inverse FFT of just those (that is the decimation).
     Much faster than mixing + a long decimation filter on millions of samples; the
     outer 10 % of the kept band is tapered so the cut does not ring."""
-    n = len(x)
-    want = max(3 * width_hz, MIN_CHANNEL_HZ)
-    dec = max(1, int(fs // want))
-    m = n // dec
-    X = sp_fft.fft(x, workers=-1)
-    k0 = int(round(offset_hz / fs * n))
-    idx = (k0 + np.arange(-(m // 2), m - m // 2)) % n
-    taper = sps.windows.tukey(m, 0.2) if dec > 1 else 1.0     # whole capture: nothing is cut
-    Y = np.fft.ifftshift(X[idx] * taper)
-    y = sp_fft.ifft(Y, workers=-1) * (m / n)
-    return y.astype(np.complex64), fs / dec
+    return cut(x, fs, offset_hz, INSPECTOR_V1, width_hz=width_hz)
 
 
 def own_signal(f: np.ndarray, sig: np.ndarray, width_hz: float) -> np.ndarray:
