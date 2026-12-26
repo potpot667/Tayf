@@ -1163,9 +1163,9 @@ function showInspection(r) {
       ["Offset", `${r.offset_hz >= 0 ? "+" : ""}${fmtHz(r.offset_hz, 2)}`, "Centre minus the requested frequency."],
       ["Occupied bandwidth (99 %)", ({ "lower bound": "≥ ", approximate: "≈ " }[r.bw_confidence] || "") + fmtHz(r.obw_hz, 1),
         "Width holding 99 % of the signal's power (ITU definition). ≥ = only part of the signal was seen (lower bound); ≈ = weak signal, approximate."],
-      ["−26 dB bandwidth", fmtHz(r.bw26_hz, 1), "Width where the spectrum is within 26 dB of its peak (emission bandwidth)."],
+      ["−26 dB bandwidth", r.bw26_reliable === false ? "not measurable" : fmtHz(r.bw26_hz, 1), "Width where the spectrum is within 26 dB of its peak (emission bandwidth). Not measurable when the peak is less than about 29 dB over the noise, or only part of the signal was seen."],
       ["Power", `${r.power_dbfs.toFixed(1)} dBFS`, "Signal power in the channel, noise removed, averaged over the whole capture (gaps included). dBm needs calibration."],
-      ["SNR", `${r.snr_db.toFixed(1)} dB`, "Signal power over the noise in its occupied bandwidth."],
+      ["SNR", `${r.snr_db.toFixed(1)} dB` + (r.on_share != null && r.on_share < 0.9 ? ` while on (${(100 * r.on_share).toPrecision(2)} % of the time)` : ""), "Signal power over the noise in its occupied bandwidth, while the signal is on."],
       ["Noise density", `${r.noise_dbfs_hz.toFixed(1)} dBFS/Hz`, "Noise around the signal, per Hz."],
       ["Activity", b.continuous ? "continuous" : b.unit === "packet"
         ? `${b.count} packet${b.count === 1 ? "" : "s"}, ${(100 * b.duty).toFixed(0)} % airtime`
@@ -1202,7 +1202,7 @@ function showInspection(r) {
   }
   $("insp-metrics").innerHTML = m.map(([k, v, tip]) => `<div data-tip="${esc(tip)}"><span>${k}</span><b>${esc(v)}</b></div>`).join("");
   // Hints: interpretations that can be wrong, each with what it rests on
-  $("insp-hints").innerHTML = !found ? "" : (r.width_warning || r.span_warning) ? [r.span_warning, r.width_warning].filter(Boolean).map((w) => `<div class="alert-chip wrap">${esc(w)}</div>`).join("") : r.hints.length
+  $("insp-hints").innerHTML = !found ? (r.width_warning ? `<div class="alert-chip wrap">${esc(r.width_warning)}</div>` : "") : (r.width_warning || r.span_warning) ? [r.span_warning, r.width_warning].filter(Boolean).map((w) => `<div class="alert-chip wrap">${esc(w)}</div>`).join("") : r.hints.length
     ? r.hints.map((h) => `<span class="hint" data-tip="A rule-based hint, not a measurement. The Modulation estimate above is what the classifier says."><span class="tag">hint</span><b>${esc(h.name)}: ${esc(h.value)}</b><span class="basis">${esc(h.basis)}</span></span>`).join("")
     : '<span class="muted">No modulation hint (no symbol-rate line, no clear keying pattern).</span>';
   $("insp-notes").textContent = r.notes.join(" ");

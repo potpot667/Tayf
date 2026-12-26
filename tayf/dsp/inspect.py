@@ -56,8 +56,40 @@ FSK_MIN_DWELL = 0.7             # share of on-time near an FSK level for an FSK 
 NOISE_BURST_RATIO = 3.0         # timed bursts must be at least this many times more frequent than noise's own
 FOUND_SNR_DB = 6.0              # below this (and no clear bursts) there is no reliable signal
 FOUND_BURST_DB = 10.0           # ... a bursty signal counts if its pulses stand this far over the noise
+# --- fixes of 2026-12-25 (notebook 05, section 22) ---
+CALM_LOOKS = (64, 32, 16, 8, 4)  # (and 2 for strong signals: FINE_DB)
+                                # envelope averaging tried, in independent noise samples: the calmest that hides nothing wins
+SILENT_MAX = 0.05               # ... "hides nothing": at most this share of a burst is silent on the 4-sample envelope
+MAIN_DB = 20.0                  # bursts this far below the strongest do not decide the averaging
+CONTRAST_DB = 6.0               # bursts must stand this far over what is left between them (the 6 dB presence rule, in time)
+PACKET_CONTRAST_DB = 10.0       # activity this far over what lies between it is never called continuous
+FINE_DB = 15.0                  # activity this strong hides no gap in noise: 2 looks are enough to see one
+CLEAR_LEN = 1.5                 # bursts and gaps must be this many averaging windows long (shorter ones are stretched by it)
+BLIP_LEN, BLIP_DB = 1.5, 1.5    # a burst is real if it is this much longer, or this many dB stronger, than noise's own blips
+KEYED_SILENCE = 0.3             # a signal silent for this share of the time is keyed, not continuous
+ON_ONLY_BELOW = 0.9             # on-time share below which the spectrum is measured only while on
+SPLIT_DB = 6.0                  # touching signals are cut at a dip this deep (as the detector's split rule)
+NEIGHBOUR_MAX_BELOW_DB = 12.0   # peaks further below ours than this are not cut away (a keyed carrier's side lobe is 13 dB down)
+COMB_LINES, COMB_JITTER = 4, 0.1 # this many humps, evenly spaced within 10 % = the lines of one signal (FM with a tone)
+INSIDE_DB = 6.0                 # channel "noise" this far over the capture's own floor = selection inside a signal
+BW26_PEAK_DB = 29.0             # the -26 dB points are measurable only if the peak stands this far over the noise
+RATE_PER_OBW = (0.55, 1.1)      # a PSK/QAM symbol rate over its 99 % bandwidth is ~0.6 (roll-off 1) to ~1 (roll-off 0)
+CONST_ENV_SNR_DB = 12.0         # constant-envelope test from this SNR (the symbol-rate search starts there too)
 MIN_SYMBOLS_PER_PULSE = 20      # a symbol-rate line needs many symbols inside each pulse (else it is the pulse train)
 SYMBOL_LINE_DB = 15.0           # |x|^2 line over its surroundings to count as a symbol rate
+
+
+@dataclass(frozen=True)
+class Fixes:
+    """Switches of the 2026-12-25 fixes; LEGACY (all off) is the Inspector validated in notebook 05, sections 2-17."""
+    activity_first: bool = True     # find the activity, measure only while on; calm envelope; each burst judged by itself
+    split_neighbours: bool = True   # cut at the dip between touching signals; say when a stronger one lies outside the width
+    narrow_width: bool = True       # a selection inside a wide signal is reported as such, not as "nothing here"
+    flag_bw26: bool = True          # say when the -26 dB bandwidth cannot be measured
+    own_envelope: bool = True       # constant-envelope test on the signal's own band, noise removed
+
+
+LEGACY = Fixes(False, False, False, False, False)
 
 
 @dataclass
@@ -108,6 +140,10 @@ class Inspection:
     noise_like: bool = False                     # flat, noise-like envelope, no carrier (OFDM-like): packets, no symbols
     spectral_flatness: float | None = None       # inside the OBW: 1 = flat (noise, OFDM), lower = peaked
     envelope_spread: float | None = None         # std/mean of |x| while on (constant envelope ~0, noise ~0.52)
+    snr_avg_db: float | None = None              # SNR averaged over the capture, silences included (snr_db: while on)
+    on_share: float | None = None                # share of the capture the signal is on
+    bw26_reliable: bool = True                   # False: the -26 dB points are in the noise (or only part was seen)
+    neighbour_hz: float | None = None            # a stronger signal's peak outside the chosen width (same scale as f_center_hz)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -188,6 +224,75 @@ def own_signal(f: np.ndarray, sig: np.ndarray, width_hz: float) -> np.ndarray:
     return np.isin(lab, keep)
 
 
+def _is_comb(f: np.ndarray, up: np.ndarray) -> bool:
+    """True if the humps marked in `up` are evenly spaced: the lines of one periodic modulation. Two neighbours give
+    two humps, and the humps of speech or music fall at uneven places."""
+    lab, n = ndimage.label(up)
+    if n < COMB_LINES:
+        return False
+    gaps = np.diff([f[a.start:a.stop].mean() for (a,) in ndimage.find_objects(lab)])
+    return bool(gaps.std() < COMB_JITTER * gaps.mean())
+
+
+def split_neighbours(f: np.ndarray, p: np.ndarray, noise: float, mine: np.ndarray, width_hz: float):
+    """Touching signals: keep what belongs to the chosen width -> (bins kept, cuts in Hz, stronger neighbour in Hz or None).
+
+    On each side the strongest peak OUTSIDE the chosen width is compared with the strongest inside. With a dip at least
+    SPLIT_DB below both between them they are two signals: cut there. An outside peak that is stronger with no such dip
+    means the chosen band is only that neighbour's skirt: nothing can be cut, but it must be said. When both sides have
+    such a peak the choice sits between two parts of one signal (the tones of FSK): left alone."""
+    df = f[1] - f[0]
+    w = max(1, int(round(width_hz / 20 / df)))
+    ps = ndimage.uniform_filter1d(np.where(mine, p, noise), w, mode="nearest")
+    half, r = width_hz / 2, 10 ** (SPLIT_DB / 10)
+    inside = np.abs(f) <= half
+    cuts, skirt = [], []
+    if inside.sum() < 5 or not mine.any():
+        return mine, [], None
+    for sgn in (-1, 1):
+        out = np.flatnonzero(mine & (sgn * f > half))
+        if not len(out):
+            continue
+        k = out[np.argmax(ps[out])]                              # the strongest peak outside, on this side
+        if ps[k] < r * noise or ps[k] < ps[inside].max() * 10 ** (-NEIGHBOUR_MAX_BELOW_DB / 10):
+            continue
+        path = np.flatnonzero((sgn * f >= -half / 2) & (sgn * f <= sgn * f[k]))     # from inside the choice to that peak
+        d = path[np.argmin(ps[path])]
+        own = inside & (sgn * f < sgn * f[d])
+        if own.any() and ps[own].max() >= r * ps[d] and ps[k] >= r * ps[d]:
+            seen = (sgn * f >= -half) & (sgn * f <= sgn * f[k])
+            if _is_comb(f, (ps > r * ps[d]) & seen):
+                continue                                         # the evenly spaced lines of one signal, not two signals
+            cuts.append((sgn, float(f[d]), float(f[k]), bool(ps[k] > ps[own].max())))
+        elif ps[k] >= r * ps[np.abs(f) <= half / 2].max():
+            skirt.append(float(f[k]))
+    keep = mine.copy()
+    for sgn, fd, _, _ in cuts:
+        keep &= sgn * f < sgn * fd
+    if not (keep & inside).any():
+        return mine, [], None
+    strong = [fk for _, _, fk, s in cuts if s]
+    return keep, [fd for _, fd, _, _ in cuts], (skirt[0] if len(skirt) == 1 else None) if skirt else (strong[0] if strong else None)
+
+
+def _wider_signal(x: np.ndarray, fs: float, offset_hz: float, level: float) -> tuple[float, float | None]:
+    """(noise density of the whole capture, width of the signal the selection lies in, or None): the stretch around
+    offset_hz where the smoothed spectrum stays within INSIDE_DB of the selection's own level."""
+    f, p = sps.welch(x, fs, nperseg=2048, return_onesided=False, detrend=False)
+    f, p = np.fft.fftshift(f), np.fft.fftshift(p)
+    ok = np.abs(f) < SPAN_FRAC * fs
+    f, p = f[ok], p[ok]
+    floor, _ = fcme(p, threshold_factor(1e-3, 0.95 * (2 * len(x) / 2048 - 1)), 0.1)
+    up = p > max(floor * 2, level * 10 ** (-INSIDE_DB / 10))
+    up = _fill_runs(up, False, 4)                       # OFDM's empty centre, dips between Bessel lines
+    k = int(np.argmin(np.abs(f - offset_hz)))
+    if not up[k]:
+        return floor, None
+    lab, _ = ndimage.label(up)
+    b = np.flatnonzero(lab == lab[k])
+    return floor, float((b[-1] - b[0] + 1) * (f[1] - f[0]))
+
+
 def _bandwidths(f: np.ndarray, p: np.ndarray, noise: float, sig: np.ndarray) -> tuple[float, float, float, float]:
     """(centre, 99 % OBW, -26 dB BW, signal power) from a channel PSD (linear, per Hz).
     Only the bins FCME judged to be signal count: summing (power - noise) over every
@@ -250,7 +355,7 @@ def _noise_burst_rate(fsc: float, cutoff: float, noise: float, w_sm: int, noise_
 
 
 def _bursts(env: np.ndarray, fs_env: float, noise_power: float, min_run: int = MIN_RUN,
-            frames: bool = True) -> tuple[Bursts, np.ndarray]:
+            frames: bool = True, slow_rule: bool = True) -> tuple[Bursts, np.ndarray]:
     on_thr, off_thr = noise_power * 10 ** (ON_DB / 10), noise_power * 10 ** (OFF_DB / 10)
     # Hysteresis without a loop: every stretch above +3 dB that reaches +6 dB somewhere is "on"
     lab, _ = ndimage.label(env > off_thr)
@@ -276,8 +381,15 @@ def _bursts(env: np.ndarray, fs_env: float, noise_power: float, min_run: int = M
     # around the threshold sample by sample, but its average stays clearly above the noise.
     w = max(1, int(1e-3 * fs_env))
     slow = _mavg(env, w)
-    if duty > 0.97 or (slow > off_thr).mean() > 0.97:
+    if duty > 0.97 or (slow_rule and (slow > off_thr).mean() > 0.97):
         return Bursts(True, 0, duty, on_power_dbfs=on_power), np.ones(len(env), bool)
+    return _burst_stats(on, env, fs_env, min_run, frames)
+
+
+def _burst_stats(on: np.ndarray, env: np.ndarray, fs_env: float, min_run: int, frames: bool = True) -> tuple[Bursts, np.ndarray]:
+    """Lengths, gaps, period and frames of the bursts in an on/off mask."""
+    duty = float(on.mean())
+    on_power = round(float(10 * np.log10(env[on].mean() + 1e-30)), 1) if on.any() else None
     edges = np.diff(on.astype(int))
     starts, ends = np.where(edges == 1)[0] + 1, np.where(edges == -1)[0] + 1
     if on[0]:
@@ -323,6 +435,114 @@ def _bursts(env: np.ndarray, fs_env: float, noise_power: float, min_run: int = M
                 gaps = [starts[i + 1] - ends[i] for i in keep[:-1] if i + 1 in kept]
     return Bursts(False, int(len(starts)) - n_stray, duty, stat(lengths), stat(gaps), period, on_power,
                   packets, packet_len, packet_period, n_complete, n_partial, n_stray, ppf), on
+
+
+def _calm_bursts(pw: np.ndarray, fs: float, noise_bw: float, noise_power: float, min_run: int, frames: bool = True):
+    """Burst search on an envelope as calm as the signal allows -> (Bursts, on, averaging in samples).
+
+    Averaging K independent noise samples makes noise cross +6 dB with probability ~exp(-K (3 - ln 4)):
+    1 in 25 looks at K = 2 (the old 4-sample average), 1 in 400 000 at K = 8. But too much averaging
+    hides short pulses and gaps. So the calmest envelope is taken that hides nothing:
+      - what it calls "on" is not silent on a K = 4 envelope (a fade of the signal rarely reaches the noise, a gap does);
+      - no stretch that a K = 8 envelope calls loud is missing from it (counted by energy: a faint blip does not decide);
+      - the main bursts (within MAIN_DB of the strongest) and their gaps are at least CLEAR_LEN times its own averaging long.
+    If none fits, the one that hides least."""
+    looks = lambda k: max(ENV_WIN if k <= 4 else 1, int(np.ceil(k * fs / noise_bw)))
+    fine = np.percentile(_mavg(pw, looks(4))[::max(1, looks(4) // 2)], 99) >= noise_power * 10 ** (FINE_DB / 10)
+    silent = _mavg(pw, looks(2 if fine else 4)) < noise_power * 10 ** (OFF_DB / 10)
+    e8 = _mavg(pw, looks(8))
+    e_loud = np.where(e8 > noise_power * 10 ** (ON_DB / 10), e8, 0.0)
+    loud_lab, n_loud = ndimage.label(e_loud > 0)
+    loud_e = np.bincount(loud_lab.ravel(), weights=e_loud.ravel(), minlength=n_loud + 1)[1:]
+    total = float(loud_e.sum())
+    keyed = silent.mean() > KEYED_SILENCE            # silent a large share of the time: on/off keying, however fast
+    best = None
+    for k in CALM_LOOKS + ((2,) if fine else ()):
+        w = looks(k)
+        if w > len(pw) // 4:
+            continue
+        env = _mavg(pw, w)
+        b, on = _bursts(env, fs, noise_power, min_run=max(min_run, w // 2), frames=frames, slow_rule=False)
+        # "continuous because its 1 ms average never reaches the noise" is for weak or fading signals, not for
+        # strong packets over a faint background
+        if not keyed and not b.continuous and not (on.any() and env[on].mean() >= 10 ** (PACKET_CONTRAST_DB / 10) * env[~on].mean()):
+            b, on = _bursts(env, fs, noise_power, min_run=max(min_run, w // 2), frames=frames)
+        n_on = int(on.sum())
+        # loud stretches with no burst at all in them (the reference's own blur reaches past every edge: not a miss)
+        hit = np.bincount(loud_lab[on], minlength=n_loud + 1)[1:] > 0 if n_loud else np.zeros(0, bool)
+        missed = float(loud_e[~hit].sum()) / total if total > 0 else 0.0
+        # noise makes a weak burst look silent now and then: about 2 (noise / burst power)^2 of it (6 % at 8 dB, 0.8 % at 12 dB)
+        hidden = max(0.0, (silent & on).sum() / n_on - 2 * (noise_power / float(pw[on].mean())) ** 2) if n_on else 0.0
+        unresolved = 0.0
+        if n_on and not b.continuous:
+            lab, m = ndimage.label(on)
+            pk = np.asarray(ndimage.maximum(env, lab, np.arange(1, m + 1)))
+            main = np.r_[False, pk >= pk.max() * 10 ** (-MAIN_DB / 10)][lab]
+            d = np.flatnonzero(np.diff(np.r_[False, main, False].astype(np.int8)))
+            ln, gp = d[1::2] - d[::2], d[2::2] - d[1:-1:2]
+            short = np.percentile(ln, 10) < CLEAR_LEN * w or (len(gp) > 0 and np.percentile(gp, 10) < CLEAR_LEN * w)
+            unresolved = SILENT_MAX if short else 0.0
+        cost = max(missed, hidden) + unresolved
+        if best is None or cost < best[0]:
+            best = (cost, b, on, w)
+        if cost <= SILENT_MAX and not unresolved:
+            break
+    if best is None:                                  # hardly any samples: the old envelope
+        b, on = _bursts(_mavg(pw, ENV_WIN), fs, noise_power, min_run=min_run, frames=frames)
+        return b, on, ENV_WIN
+    return best[1:]
+
+
+def _drop_noise_bursts(on: np.ndarray, env: np.ndarray, fs: float, H, noise: float, w: int, noise_power: float, min_run: int):
+    """Judge every burst by itself: one that is not clearly longer or stronger than what noise alone produces in as long a
+    capture with the same settings is dropped (the old check compared the NUMBER of bursts and threw clean long packets away with the blips)."""
+    n = int(min(max(len(on), 1 << 14), 2_000_000))
+    rng = np.random.default_rng(12345)
+    z = np.sqrt(noise * fs / 2) * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+    e = _mavg(np.abs(sp_fft.ifft(sp_fft.fft(z, workers=-1) * H(np.fft.fftfreq(n, 1 / fs)), workers=-1)) ** 2, w)
+    b, o = _bursts(e, fs, noise_power, min_run=min_run, frames=False)
+    if b.continuous or not o.any():
+        return on, 0
+    lab, m = ndimage.label(o)
+    longest, strongest = np.bincount(lab.ravel())[1:].max(), e[o].max()
+    lab, m = ndimage.label(on)
+    if not m:
+        return on, 0
+    ln, pk = np.bincount(lab.ravel(), minlength=m + 1)[1:], ndimage.maximum(env, lab, np.arange(1, m + 1))
+    bad = (ln <= BLIP_LEN * longest) & (np.asarray(pk) <= strongest * 10 ** (BLIP_DB / 10))
+    return on & ~np.r_[False, bad][lab], int(bad.sum())
+
+
+def _spectrum_while_on(y: np.ndarray, fs: float, on: np.ndarray, nfft_max: int):
+    """Spectrum of the stretches that hold activity -> (f, density, independent averages, scale), or None.
+
+    Hann windows with 75 % overlap weigh every sample equally, so the energy of a burst is counted exactly once whatever
+    its position; `scale` turns the mean density of the chosen stretches into the density WHILE ON. No sample is cut or
+    glued, so no artificial edges appear in the spectrum."""
+    d = np.flatnonzero(np.diff(np.r_[False, on, False].astype(np.int8)))
+    a, z = d[::2], d[1::2]
+    typical = lambda ln: np.sort(ln)[np.searchsorted(np.cumsum(np.sort(ln)), ln.sum() / 2)]      # half of the on-time is in longer ones
+    L = typical(z - a)
+    keep = (a[1:] - z[:-1]) > 3 * L                      # a pulse train (short gaps) is one stretch
+    L = typical(z[np.r_[keep, True]] - a[np.r_[True, keep]])
+    n_on = int(on.sum())
+    nfft = int(np.clip(2 ** np.floor(np.log2(max(min(L, n_on / 4), 1))), 64, nfft_max))
+    if len(y) < 2 * nfft:
+        return None
+    hop, win = nfft // 4, np.hanning(nfft + 1)[:-1].astype(np.float32)
+    c = np.r_[0, np.cumsum(on)]
+    st = np.arange(0, len(y) - nfft + 1, hop)
+    pick = c[st + nfft] - c[st] > 0
+    st = st[pick]
+    if not len(st):
+        return None
+    p = np.zeros(nfft)
+    for i in range(0, len(st), 2048):
+        seg = y[st[i:i + 2048, None] + np.arange(nfft)]
+        p += (np.abs(sp_fft.fft(seg * win, axis=1, workers=-1)) ** 2).sum(0)
+    p /= len(st) * fs * np.sum(win ** 2)
+    k_eff = max(1.0, 0.52 * len(st))                     # independent averages of Hann windows at 75 % overlap
+    return np.fft.fftfreq(nfft, 1 / fs), p, k_eff, len(st) * hop / n_on
 
 
 def _fsk_levels(inst_f: np.ndarray, on: np.ndarray, width_hz: float) -> list[float]:
@@ -437,7 +657,8 @@ def _constellation(y: np.ndarray, fs: float, rs: float) -> tuple[np.ndarray, int
     return pts, best, float(best_ratio / (ratios[6 - best] + 1e-20))
 
 
-def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned_hz: float = 0.0) -> Inspection:
+def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned_hz: float = 0.0,
+            fixes: Fixes = Fixes(), _on_only: bool = True) -> Inspection:
     """Measure the signal at `offset_hz` (relative to the I/Q's centre), about `width_hz` wide."""
     y, fsc = channelize(x, fs, offset_hz, width_hz)
     dec = int(round(fs / fsc))
@@ -452,9 +673,38 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     flat = in_span & (np.abs(f) < (0.4 if dec > 1 else 0.5) * fsc)
     f, p = f[flat], p[flat]
     k_eff = max(1.0, 0.95 * (2 * len(y) / nfft - 1))  # Welch segments (50 % overlap)
+    # Activity first: search the CHOSEN band for bursts; if the signal is on only part of the time, measure its
+    # spectrum only there (averaged over the silences, a 10 ms packet in 0.5 s loses 17 dB and "is not there")
+    on_scale, act_share = 1.0, 1.0
+    if fixes.activity_first and _on_only:
+        n0, _ = fcme(p, threshold_factor(1e-3, k_eff), 0.1)
+        fb = np.fft.fftfreq(len(y), 1 / fsc)
+        H0 = _band_filter(np.abs(fb), max(width_hz / 2, 500.0)) * (np.abs(fb + offset_hz) < SPAN_FRAC * fs)
+        bw0 = float(np.mean(H0 ** 2)) * fsc
+        if bw0 > 0:
+            pw0 = np.abs(sp_fft.ifft(sp_fft.fft(y, workers=-1) * H0, workers=-1)) ** 2
+            run0 = max(MIN_RUN, int(2 * fsc / max(width_hz, 1e3)))
+            b0, on0, w0 = _calm_bursts(pw0, fsc, bw0, n0 * bw0, run0, frames=False)
+            if not b0.continuous and on0.any():
+                on0, _ = _drop_noise_bursts(on0, _mavg(pw0, w0), fsc, lambda q: _band_filter(np.abs(q), max(width_hz / 2, 500.0)),
+                                            n0, w0, n0 * bw0, max(run0, w0 // 2))
+            # a steady signal just under the threshold also has "loud" moments, but no silence between them
+            if not b0.continuous and 0 < on0.mean() < ON_ONLY_BELOW and pw0[on0].mean() >= 10 ** (CONTRAST_DB / 10) * pw0[~on0].mean():
+                got = _spectrum_while_on(y, fsc, on0, nfft)
+                if got is not None:
+                    fo, po, ko, on_scale = got
+                    fo, po = np.fft.fftshift(fo), np.fft.fftshift(po)
+                    ok = (np.abs(fo + offset_hz) < SPAN_FRAC * fs) & (np.abs(fo) < (0.4 if dec > 1 else 0.5) * fsc)
+                    f, p, k_eff, act_share, nfft = fo[ok], po[ok], ko, float(on0.mean()), len(fo)
     # the detector's noise estimate, inside the channel (start low: a wide signal can fill most of it)
     noise, clean = fcme(p, threshold_factor(1e-3, k_eff), 0.1)
     mine = own_signal(f, ~clean, width_hz)
+    neighbour, cuts = None, []
+    if fixes.split_neighbours:
+        mine, cuts, neighbour = split_neighbours(f, p, noise, mine, width_hz)
+        if cuts:
+            notes.append("A neighbour touches this signal: cut at the dip between them (" + ", ".join(f"{1e-6 * (f_tuned_hz + offset_hz + q):.4f}" for q in cuts)
+                         + " MHz)." + (" The neighbour is the stronger one." if neighbour is not None else ""))
     # other signals: pieces outside ours that stand clear of the noise (single-bin
     # FCME false alarms, ~pfa x bins of them, are not signals)
     # ... and that are not far weaker than ours (a signal's own skirts and sidelobes, e.g. the
@@ -463,6 +713,7 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     if (~clean & ~mine & (p > noise * 10 ** (OTHER_MIN_DB / 10)) & (p > peak * 10 ** (-OTHER_MAX_BELOW_DB / 10))).any():
         notes.append("Other signals share this channel; only the one at the requested frequency is measured.")
     centre, obw, bw26, sig_power = _bandwidths(f, p, noise, mine)
+    peak_own = float(p[mine].max()) if mine.any() else 0.0
     # Wider than the width asked for: the signal reaches the edge of what is analysed, or
     # its occupied bandwidth is well over the request. Only a slice of it is seen (an FM
     # station through a 20 kHz window swings in and out and looks bursty or digital), so
@@ -477,10 +728,12 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     margin = max(2 * df_, 0.015 * fs)
     beyond_span = bool(mine.any() and obw > 0 and ((lo_is_span and centre - obw / 2 <= f[0] + margin) or
                                                    (hi_is_span and centre + obw / 2 >= f[-1] - margin)))
-    partial = too_narrow or beyond_span
+    on_skirt = neighbour is not None and not cuts           # the choice is only the edge of a stronger signal
+    partial = too_narrow or beyond_span or on_skirt
     if obw >= 0.8 * fsc and dec > 1:
         notes.append("The signal fills most of the channel: the bandwidths may be underestimated.")
     noise_in_obw = noise * max(obw, fsc / nfft)
+    sig_power = sig_power * on_scale                     # while on (1.0 for a steady signal)
     snr = 10 * np.log10(sig_power / noise_in_obw) if sig_power > 0 else -np.inf
     # 3. bursts, on the envelope of the signal's own band only (a narrow signal then
     #    competes with little noise; its edges can't be sharper than ~1/bandwidth anyway)
@@ -493,11 +746,14 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     yb = sp_fft.ifft(Y, workers=-1).astype(np.complex64)   # the signal's band only, centred at 0 Hz
     env = _mavg(np.abs(yb) ** 2, ENV_WIN)
     noise_power = noise * 3 * cutoff                   # noise power in that band (flat 2x cutoff + roll-off)
+    if fixes.activity_first:
+        band_bw = float(np.mean(_band_filter(fa, cutoff) ** 2)) * fsc       # exact, also where the filter passes the channel's edge
+        noise_power = noise * band_bw
     # Noise-like (OFDM-like: Wi-Fi, LTE, DVB-T): a flat spectrum, an envelope spread like
     # noise's, no carrier. Its envelope fades within each packet (many subcarriers adding up),
     # so pulse logic would chop one packet into hundreds of "pulses": smooth over about one
     # OFDM symbol and close gaps shorter than PACKET_SMOOTH_S instead, and do not group frames.
-    carrier = _carrier_fraction(f, p, noise, mine, sig_power)
+    carrier = _carrier_fraction(f, p, noise, mine, sig_power / on_scale)
     band = mine & (np.abs(f - centre) <= obw / 2)
     q = np.clip(p[band] - noise, 1e-30, None)
     flatness = float(np.exp(np.mean(np.log(q))) / np.mean(q)) if band.sum() >= 8 else None
@@ -513,8 +769,27 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
         w_sm = max(ENV_WIN, int(PACKET_SMOOTH_S / 2 * fsc))
         env_b = _mavg(np.abs(yb) ** 2, w_sm)
         min_run = max(min_run, int(PACKET_SMOOTH_S * fsc))
-    # the envelope cannot change faster than ~1/(2 x cutoff): shorter gaps are noise
-    bursts, on = _bursts(env_b, fsc, noise_power, min_run=min_run, frames=not noise_like)
+    if fixes.activity_first:
+        # the calm envelope; first without knowing what the signal is, then its envelope spread is judged on the
+        # true on-time only (noise blips and burst edges made real BLE packets look "OFDM-like")
+        pw = np.abs(yb) ** 2
+        base_run = max(MIN_RUN, int(fsc / cutoff))
+        bursts, on, w_sm = _calm_bursts(pw, fsc, band_bw, noise_power, base_run)
+        if on.sum() > 100 and not bursts.continuous:
+            core = ndimage.binary_erosion(on, iterations=1) if on.sum() < 1000 else on
+            a_on = np.abs(yb[core]) if core.sum() > 50 else np.abs(yb[on])
+            spread = float(a_on.std() / (a_on.mean() + 1e-20))
+        noise_like = bool(flatness is not None and flatness >= NOISE_LIKE_FLATNESS and spread >= NOISE_LIKE_CV
+                          and carrier < NOISE_LIKE_CARRIER and obw >= 100e3)
+        min_run = base_run
+        if noise_like and not bursts.continuous:
+            min_run = max(base_run, int(PACKET_SMOOTH_S * fsc))
+            bursts, on, w_sm = _calm_bursts(pw, fsc, band_bw, noise_power, min_run, frames=False)
+    else:
+        # the envelope cannot change faster than ~1/(2 x cutoff): shorter gaps are noise
+        bursts, on = _bursts(env_b, fsc, noise_power, min_run=min_run, frames=not noise_like)
+    if on_scale != 1.0 and bursts.continuous:            # on all the time after all: measure the whole capture
+        return inspect(x, fs, offset_hz, width_hz, f_tuned_hz, fixes, _on_only=False)
     if noise_like:
         bursts.unit = "packet"
     # Fragmentation test (data-driven, for wide signals not caught by the noise-like check, e.g.
@@ -536,7 +811,20 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     # on noise alone (same density, filter, smoothing and threshold) and compare the rates. A weak
     # signal once gave "23 434 pulses" of ~1 us: exactly what the noise there produces.
     bursts_timed = True
-    if not bursts.continuous and bursts.count:
+    if fixes.activity_first and not bursts.continuous and on.any():
+        env_w = _mavg(np.abs(yb) ** 2, w_sm)
+        run_w = max(min_run, w_sm // 2)
+        kept, n_bad = _drop_noise_bursts(on, env_w, fsc, lambda q: _band_filter(np.abs(q), cutoff), noise, w_sm, noise_power, run_w)
+        if n_bad and not kept.any():
+            bursts_timed = False
+            notes.append(f"Burst timing not measurable: the {n_bad} bursts found are neither longer nor stronger than what noise "
+                         "alone produces with the same settings.")
+            bursts = Bursts(False, 0, float(on.mean()), unit=bursts.unit)
+        elif n_bad:
+            unit = bursts.unit
+            bursts, on = _burst_stats(kept, env_w, fsc, run_w, frames=not (noise_like or packetized))
+            bursts.unit = unit
+    elif not bursts.continuous and bursts.count:
         rate = bursts.count / (len(y) / fsc)
         noise_rate = _noise_burst_rate(fsc, cutoff, noise, w_sm, noise_power, min_run)
         if rate < NOISE_BURST_RATIO * noise_rate:
@@ -552,10 +840,27 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     inst = np.angle(yb[1:] * np.conj(yb[:-1])) * fsc / (2 * np.pi)
     inst = _mavg(inst, ENV_WIN)
     levels = _fsk_levels(inst, on, max(obw, 1e3))
+    inside_warning = None
     # 5. symbol rate + constellation (linear modulations only)
     ys = yc[on] if not bursts.continuous and on.sum() > 1000 else yc
     mag = np.abs(ys)
     const_env = mag.std() / (mag.mean() + 1e-20) < CONST_ENV_CV and snr > 15
+    if fixes.own_envelope:
+        # on the signal's own band (the channel is up to 3x wider and adds noise and neighbours that make any envelope
+        # look uneven), and without the part of the spread that noise explains: std^2 ~ N / 2 for a constant |x|
+        n_in = noise_power if fixes.activity_first else noise * float(np.mean(_band_filter(fa, cutoff) ** 2)) * fsc
+        own = yb
+        if cuts:                                         # a touching neighbour was cut away: keep it out of here too
+            fc_ = np.fft.fftfreq(len(y), 1 / fsc) + centre
+            keep = (fc_ >= f[mine].min()) & (fc_ <= f[mine].max())
+            n_in = noise * float(np.mean(np.where(keep, _band_filter(fa, cutoff), 0.0) ** 2)) * fsc
+            own = sp_fft.ifft(Y * keep, workers=-1)
+            ys = own[on] if not bursts.continuous and on.sum() > 1000 else own
+        own_env = np.abs(own[on]) if not bursts.continuous and on.sum() > 1000 else np.abs(own)
+        cv = np.sqrt(max(0.0, float(own_env.var()) - n_in / 2)) / (float(own_env.mean()) + 1e-20)
+        # beside a strong steady carrier even a small swing is AM (a sine of depth m gives std/mean = m / sqrt 2)
+        limit = AM_MIN_DEPTH / np.sqrt(2) if bursts.continuous and carrier >= AM_MIN_CARRIER else CONST_ENV_CV
+        const_env = bool(cv < limit and snr >= CONST_ENV_SNR_DB)
     # AM-like: a continuous carrier whose envelope swings (more than noise would make
     # it). Its |x|^2 has a line at the audio tone, which must not be read as a symbol rate.
     am_depth = am_audio = None
@@ -566,6 +871,8 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     # On/off keying (OOK/ASK): bursts of a carrier. Its pulse train puts lines in |x|^2 that
     # are not a symbol rate; the information is in the pulse timing.
     ook = bool(not bursts.continuous and bursts.count >= 3 and carrier >= AM_MIN_CARRIER and not partial)
+    if fixes.activity_first and len(levels) > 1:         # two dwelt-on frequencies: packets of FSK, not a keyed carrier
+        ook = False
     found = bool(mine.any() and (snr >= FOUND_SNR_DB or (
         bursts_timed and not bursts.continuous and bursts.on_power_dbfs is not None
         and bursts.on_power_dbfs - 10 * np.log10(noise_power) >= FOUND_BURST_DB)))
@@ -573,6 +880,10 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     line = None if (const_env or am_depth is not None or ook or not found or partial or noise_like or packetized
                     or snr < SYMBOL_MIN_SNR_DB) else _symbol_rate(ys, fsc, max(obw, 1e3))
     rs, line_db = line if line else (None, None)
+    if rs is not None and fixes.own_envelope and not RATE_PER_OBW[0] <= rs / max(obw, 1.0) <= RATE_PER_OBW[1]:
+        notes.append(f"A |x|^2 line at {rs / 1e3:.1f} kHz was ignored: a PSK/QAM signal {obw / 1e3:.0f} kHz wide has a symbol rate of about "
+                     f"{0.6 * obw / 1e3:.0f} to {obw / 1e3:.0f} kBd (FM stereo's 19 kHz pilot, for example, makes such lines).")
+        rs = line_db = None
     if rs is not None and not bursts.continuous and (~on).sum() >= 4096:
         # a real symbol-rate line exists only while the signal is on; one that is also there in
         # the gaps comes from the receiver (spurs beating together), not from symbols
@@ -627,15 +938,29 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
                     "(in that width) would be missed. No measurements or modulation hints are given. "
                     "For a short transmission, use Arm capture."]
         levels, am_depth, am_audio = [], None, None
+    if not found and fixes.narrow_width and dec > 1:
+        # "noise" far over the capture's own noise: the chosen width is filled by a signal wider than all that was analysed
+        floor, wide = _wider_signal(x, fs, offset_hz, noise)
+        over = 10 * np.log10(noise / floor)
+        if over >= INSIDE_DB:
+            inside_warning = (f"The {width_hz / 1e3:g} kHz you chose lie inside a wider signal: everything here is {over:.0f} dB over the "
+                              "noise of the rest of the capture, so there is no edge to measure from. "
+                              + (f"It looks about {wide / 1e3:.0f} kHz wide: choose at least that." if wide else "Choose a wider width."))
+            notes[:] = [inside_warning]
     # Hints: interpretations that may be wrong, each with what it rests on
     hints = []
-    width_warning = None
+    width_warning = inside_warning
     span_warning = None
-    if found and too_narrow:
+    if found and too_narrow and not on_skirt:            # (a stronger neighbour is the better explanation)
         width_warning = (f"The signal is wider than the {width_hz / 1e3:g} kHz you chose (it fills at least "
                          f"{obw / 1e3:.0f} kHz of what was analysed): only a slice of it was measured. "
                          "Choose a wider width; until then bandwidths are lower bounds and no modulation hint is given.")
         notes.insert(0, width_warning)
+    if found and on_skirt:
+        w = (f"A stronger neighbour at {(f_tuned_hz + offset_hz + neighbour) / 1e6:.4f} MHz covers the {width_hz / 1e3:g} kHz you chose, with no "
+             "dip between them: these measurements belong mostly to the neighbour. Select it, or choose a narrower width around your signal.")
+        width_warning = w if width_warning is None else width_warning + " " + w
+        notes.insert(0, w)
     if found and beyond_span:
         span_warning = (f"The signal runs past the edge of what the radio captured (±{SPAN_FRAC * fs / 1e6:.1f} MHz "
                         f"around {f_tuned_hz / 1e6:.3f} MHz): only {obw / 1e6:.2f} MHz of it was seen. Retune to "
@@ -672,7 +997,7 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
                                         noverlap=0, mode="psd")
     sxx = np.fft.fftshift(sxx, axes=0)
     cols = sxx[:, :: max(1, sxx.shape[1] // nseg)][:, :nseg]
-    series = {"fs": fsc, "env": env, "yb": yb, "inst": inst, "on_db": round(10 * np.log10(noise_power) + ON_DB, 2)}
+    series = {"fs": fsc, "env": env, "yb": yb, "inst": inst, "on": on, "on_db": round(10 * np.log10(noise_power) + ON_DB, 2)}
     views = {
         "spectrum": {"f_hz": _thin(f + offset_hz + f_tuned_hz, 512).tolist(),
                      "db": _thin(10 * np.log10(p + 1e-30), 512).round(2).tolist(),
@@ -685,9 +1010,18 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     }
     if not found:
         bursts, centre = Bursts(False, 0, 0.0), 0.0
+    # -26 dB points exist only if the spectrum is seen 26 dB down and a little more, over the noise
+    peak_db = 10 * np.log10(max(peak_own, 1e-30) / noise)
+    bw26_ok = not fixes.flag_bw26 or (peak_db >= BW26_PEAK_DB and not partial)
+    if found and not bw26_ok:
+        notes.append(f"-26 dB bandwidth not reliable: " + ("only part of the signal was measured." if partial else
+                     f"the spectrum's peak is only {peak_db:.0f} dB over the noise (needs {BW26_PEAK_DB:.0f}), so the -26 dB points are lost in it. "
+                     "Use the 99 % bandwidth."))
+    on_share = 1.0 if bursts.continuous else float(on.mean())
+    snr_avg = snr if not np.isfinite(snr) else snr + 10 * np.log10(max(act_share, 1e-9))
     r = Inspection(f_center_hz=float(f_tuned_hz + offset_hz + centre), offset_hz=float(centre),
                       obw_hz=round(obw, 1) if found else None, bw26_hz=round(bw26, 1) if found else None,
-                      power_dbfs=round(float(10 * np.log10(sig_power + 1e-30)), 1) if found else None,
+                      power_dbfs=round(float(10 * np.log10(sig_power * act_share + 1e-30)), 1) if found else None,
                       noise_dbfs_hz=round(float(10 * np.log10(noise)), 1), snr_db=round(float(snr), 1) if np.isfinite(snr) else None,
                       fs_channel_hz=fsc, duration_s=round(len(y) / fsc, 3), bursts=bursts, fsk_levels_hz=levels,
                       symbol_rate_hz=None if rs is None else round(rs, 1), constellation_order=order,
@@ -697,7 +1031,9 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
                       bw_confidence="lower bound" if partial else ("approximate" if snr < 10 else "good"),
                       noise_like=noise_like and found, spectral_flatness=None if flatness is None else round(flatness, 2),
                       envelope_spread=round(spread, 2),
-                      symbol_line_db=None if line_db is None else round(line_db, 1))
+                      symbol_line_db=None if line_db is None else round(line_db, 1),
+                      snr_avg_db=round(float(snr_avg), 1) if np.isfinite(snr_avg) else None, on_share=round(on_share, 4) if found else None,
+                      bw26_reliable=bool(bw26_ok), neighbour_hz=None if neighbour is None or not found else round(float(f_tuned_hz + offset_hz + neighbour), 1))
     # The channel I/Q (centred on the requested frequency) is kept for saving, not in to_dict
     r.channel, r.channel_center_hz, r.series = y, f_tuned_hz + offset_hz, series
     return r

@@ -28,14 +28,15 @@ def test_examples_are_well_formed_and_reproducible(label):
 
 @pytest.mark.parametrize("label", ["AM", "WBFM", "NBFM", "GMSK", "OFDM", "QPSK", "GFSK"])
 def test_inspector_measures_the_generated_snr(label):
-    """The generator's SNR convention and the Signal Inspector agree (bursty signals read
-    lower by 10 log10(airtime), since the Inspector uses the average power)."""
-    errs = []
+    """The generator's SNR convention and the Signal Inspector agree: SNR while transmitting, and the average
+    over the capture is lower by 10 log10(airtime)."""
+    errs, avg = [], []
     for s in range(6):
         y, m = make_example(label, np.random.default_rng(100 + s), snr_db=15.0, imp=CLEAN)
         r = inspect(y, m["fs_hz"], 0.0, m["obw_hz"])
-        errs.append(r.snr_db - (15.0 + 10 * np.log10(m["airtime"])))
-    assert abs(np.median(errs)) < 1.5, errs
+        errs.append(r.snr_db - 15.0)
+        avg.append(r.snr_avg_db - (15.0 + 10 * np.log10(m["airtime"])))
+    assert abs(np.median(errs)) < 1.5 and abs(np.median(avg)) < 1.5, (errs, avg)
 
 
 def test_splits_are_per_group_and_roughly_70_15_15(tmp_path):
