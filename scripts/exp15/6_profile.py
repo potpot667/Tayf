@@ -1,0 +1,2 @@
+import cProfile, pstats, sys, importlib; sys.path.insert(0, "scripts/exp15"); m = importlib.import_module("2_speed")
+c = [c for c in m.CASES if c[0] == sys.argv[1]][0]; pr = cProfile.Profile(); pr.enable(); r = m.run(c); pr.disable(); print(c[0], round(r["inspect_s"], 1), round(r["classify_s"], 1)); s = pstats.Stats(pr); s.sort_stats("tottime").print_stats(22); s.sort_stats("cumtime").print_stats("inspect.py|classify.py|verify.py|fingerprints.py|ble.py", 28)

@@ -30,6 +30,7 @@ Every result carries a `status` the dashboard switches on (it never re-derives t
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 
@@ -49,6 +50,7 @@ MAX_SAMPLES = 20_000_000
 MAX_WINDOWS = 32              # signal_eval: no confident errors from 10 windows up; features cost ~10 ms each
 NOISE_LIKE_WIDEBAND = "Noise-like wideband"
 USE_CHECKS = True              # independent checks (tayf.dsp.verify); False only for evaluation runs
+USE_FINGERPRINTS = True        # ... and the ones of tayf.dsp.fingerprints (GSM, 3G, FM pilot, voice on a carrier); False = as before 2026-12-28
 USE_GUARD = True               # distance check + family level (signal_level.guard); False only for evaluation runs
 LO_GUARD_FRAC = 0.002          # of the sample rate, around the LO (as tayf.ml.real.check)
 
@@ -98,11 +100,15 @@ def classify_capture(x: np.ndarray, fs: float, fc: float, f_center_hz: float, ob
     passes outranks the estimate; a check that fails changes nothing. `estimate` keeps the answer from
     before the checks, so the two are never confused. active = the selected signal's own activity,
     (slot length in s, bool per slot), to place each check's evidence against it (dsp.evidence)."""
+    use = USE_CHECKS if checks is None else checks
+    ready = None
+    if use and signal_found and obw_hz and obw_hz > 0:     # the checks do not need the estimate: both at the same time
+        ready = _start_checks(x, fs, fc, f_center_hz, min(obw_hz, width_hz) if width_hz else obw_hz)
     res = _estimate(x, fs, fc, f_center_hz, obw_hz, signal_found, noise_like, profile, model, raw_lo, width_hz)
     res["estimate"] = {k: res[k] for k in ("decision", "status", "basis", "evidence", "reason")}
-    if (USE_CHECKS if checks is None else checks) and signal_found and obw_hz and obw_hz > 0:
+    if ready is not None:
         obw = min(obw_hz, width_hz) if width_hz else obw_hz
-        res = _apply_checks(res, x, fs, fc, f_center_hz, obw, active)
+        res = _apply_checks(res, x, fs, fc, f_center_hz, obw, active, ready)
     return res
 
 
@@ -175,21 +181,45 @@ def _estimate(x: np.ndarray, fs: float, fc: float, f_center_hz: float, obw_hz: f
 
 
 # ------------------------------------------------------------------ independent checks (step 4)
-VERIFIED_NAMES = {("OFDM",): "OFDM", ("DSSS",): "DSSS (802.11b)", ("DSSS", "OFDM"): "OFDM + DSSS", ("GFSK",): "GFSK"}
+VERIFIED_NAMES = {("OFDM",): "OFDM", ("DSSS",): "DSSS (802.11b)", ("DSSS", "OFDM"): "OFDM + DSSS", ("GFSK",): "GFSK",
+                  ("WCDMA",): "WCDMA (3G)", ("carrier",): "Unmodulated carrier"}
 
 
-def _apply_checks(res: dict, x, fs, fc, f_center_hz, obw_hz, active=None) -> dict:
+_CHECKS = ThreadPoolExecutor(4, thread_name_prefix="tayf-check")
+
+
+def _voice(fp, x, fs, off, f_center_hz, obw_hz) -> dict:
+    """In the FM broadcast band a quiet station is narrow for a moment and passes as a two-way radio: there only "carrier" counts."""
+    c = fp.voice_on_carrier(x, fs, off, obw_hz)
+    if c["result"] == "pass" and fp.FM_BAND[0] <= f_center_hz <= fp.FM_BAND[1] and c["value"]["modulation"] != "carrier":
+        c = {**c, "result": "fail", "where": None, "evidence": c["evidence"] + "; in the FM broadcast band this is not proof of a two-way radio"}
+    return c
+
+
+def _start_checks(x, fs, fc, f_center_hz, obw_hz) -> list:
+    """Every check, running at the same time: [(name, its future)] in the order they are listed."""
+    from ..dsp import fingerprints as fp
+    from ..dsp import verify as vf
+    off = f_center_hz - fc
+    jobs = [("OFDM cyclic prefix", lambda: vf.ofdm_cyclic_prefix(x, fs, off, obw_hz)), ("DSSS Barker code", lambda: vf.dsss_barker(x, fs, off, obw_hz)),
+            ("BLE decode", lambda: vf.ble_identity(x, fs, fc, f_center_hz))]
+    if USE_FINGERPRINTS:
+        jobs += [("GSM symbol rate", lambda: fp.gsm_rate(x, fs, fc, f_center_hz, obw_hz)), ("3G chip rate", lambda: fp.umts_chip_rate(x, fs, off, obw_hz)),
+                 ("FM stereo pilot", lambda: fp.fm_pilot(x, fs, off, obw_hz)), ("FM undone by its own audio", lambda: fp.fm_undo(x, fs, off, f_center_hz, obw_hz)),
+                 ("Voice on a carrier", lambda: _voice(fp, x, fs, off, f_center_hz, obw_hz))]
+    return [(name, _CHECKS.submit(run)) for name, run in jobs]
+
+
+def _apply_checks(res: dict, x, fs, fc, f_center_hz, obw_hz, active=None, ready=None) -> dict:
     from ..dsp import evidence as ev
     from ..dsp import verify as vf
     from .labels import mod_family
     t0 = time.perf_counter()
     off = f_center_hz - fc
     checks = []
-    for name, run in (("OFDM cyclic prefix", lambda: vf.ofdm_cyclic_prefix(x, fs, off, obw_hz)),
-                      ("DSSS Barker code", lambda: vf.dsss_barker(x, fs, off, obw_hz)),
-                      ("BLE decode", lambda: vf.ble_identity(x, fs, fc, f_center_hz))):
+    for name, run in ready or _start_checks(x, fs, fc, f_center_hz, obw_hz):
         try:
-            checks.append(run())
+            checks.append(run.result())
         except Exception as e:                               # a check that crashes says nothing, and stops no other
             checks.append({"check": name, "result": "inconclusive", "value": None, "evidence": f"check failed: {e}", "error": str(e)})
     for c in checks:                                         # where the evidence lies, against the selected signal
@@ -197,8 +227,9 @@ def _apply_checks(res: dict, x, fs, fc, f_center_hz, obw_hz, active=None) -> dic
             c["where"] = ev.to_absolute(c["where"], fc)
             c["association"] = ev.associate(c["where"], f_center_hz, obw_hz, active)
     passed = {c["check"] for c in checks if c["result"] == "pass"}
-    proves = {"OFDM cyclic prefix": "OFDM", "DSSS Barker code": "DSSS", "BLE decode": "GFSK"}
-    proved = sorted({proves[c] for c in passed if c in proves})
+    proves = {"OFDM cyclic prefix": "OFDM", "DSSS Barker code": "DSSS", "BLE decode": "GFSK", "GSM symbol rate": "GMSK", "3G chip rate": "WCDMA", "FM stereo pilot": "WBFM", "FM undone by its own audio": "WBFM"}
+    said = {c["value"]["modulation"] for c in checks if c["check"] == "Voice on a carrier" and c["result"] == "pass"}
+    proved = sorted({proves[c] for c in passed if c in proves} | said)
     fsk_shown = "GFSK" in proved or mod_family(res.get("decision") or "") == "FSK" or res.get("mod_family") == "FSK"
     if fsk_shown and obw_hz > 0:
         try:
@@ -225,6 +256,8 @@ def _apply_checks(res: dict, x, fs, fc, f_center_hz, obw_hz, active=None) -> dic
             sysname = c["value"]["system"]
             fams.append(f"{sysname} (symbol {c['value']['lag_us']} us)" if "Wi-Fi" not in sysname or
                         2.4e9 <= f_center_hz <= 7.2e9 else f"OFDM with {sysname} numerology")
+    fams += [{"GMSK": "GSM", "WCDMA": "3G (UMTS)", "WBFM": "FM broadcast (stereo)" if "FM stereo pilot" in passed else "FM broadcast (no stereo pilot: mono)", "NBFM": "Two-way radio, voice", "AM": "AM voice",
+              "carrier": "Transmitter on, nothing said (or a receiver spur)"}[p] for p in proved if p in ("GMSK", "WCDMA", "WBFM", "NBFM", "AM", "carrier")]
     fams += ["802.11b DSSS packets also on the channel (other transmitters)" for c in checks if c["result"] == "present"]
     basis = "; ".join(c["evidence"] for c in checks if c["result"] == "pass")
     if before and before not in proved and before != name:

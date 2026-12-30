@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..core.models import ReceiverSettings, utc_now
-from ..core.sigmf_io import SigMFRecording
+from ..core.sigmf_io import SigMFRecording, add_ids, new_recording_id, write_json
 from . import history as H
 
 SCHEMA = Path(__file__).with_name("schema.sql")
@@ -22,6 +22,25 @@ MIGRATIONS = [
     ("signal_profiles", "origin", "TEXT"),
     ("observations", "origin", "TEXT"),
     ("observations", "measurements_json", "TEXT"),
+    ("recordings", "uid", "TEXT"),                      # the permanent ID in the file's header
+    # the exact raw samples behind an observation (tayf/store/source.py)
+    ("observations", "raw_link", "TEXT"),               # 'recording', 'live capture', 'none' (raw_note says why)
+    ("observations", "raw_recording_id", "TEXT"),
+    ("observations", "raw_segment_id", "TEXT"),
+    ("observations", "raw_sample_start", "INTEGER"),    # first sample ...
+    ("observations", "raw_sample_end", "INTEGER"),      # ... and one past the last
+    ("observations", "raw_sha256", "TEXT"),             # of those samples' bytes
+    ("observations", "raw_note", "TEXT"),
+    ("observations", "in_recording_id", "TEXT"),        # live, while recording: the same samples in that recording
+    ("observations", "in_recording_start", "INTEGER"),
+    ("observations", "freq_lower_hz", "REAL"),          # edges of the 99 % occupied bandwidth
+    ("observations", "freq_upper_hz", "REAL"),
+    ("observations", "edges_basis", "TEXT"),            # 'measured', 'measured again', 'not recoverable'
+    # what the MODEL said. Verified labels are never here: they live in the files' SigMF annotations
+    ("observations", "predicted_label", "TEXT"),
+    ("observations", "predicted_score", "REAL"),
+    ("observations", "predicted_status", "TEXT"),
+    ("observations", "predicted_model", "TEXT"),
 ]
 
 # Your antennas (handoff, decision D4). Gains are the sellers' claims.
@@ -37,6 +56,9 @@ DEFAULT_ANTENNAS = [
     ("duck-8dbi", "8 dBi rubber duck (#5)", 2.4e9, 5.9e9, 8.0,
      "Wi-Fi, BLE, ESP32", "2.4 / 5 / 5.8 GHz bands"),
 ]
+# Not an antenna, but what is on the connector: chosen like one, so recordings of it say so. Never recommended.
+LOAD = ("load-50ohm", "50 Ω load (no antenna)", 1e6, 6e9, None,
+        "Receiver noise, false alarms, the HackRF's own lines", "Screwed on in place of the antenna")
 
 
 class Store:
@@ -47,15 +69,16 @@ class Store:
         self._con.row_factory = sqlite3.Row
         self._lock = threading.Lock()
         with self._lock:
-            for table, col, typ in MIGRATIONS:          # existing databases: add new columns first
-                if self._con.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone():
-                    cols = {r[1] for r in self._con.execute(f"PRAGMA table_info({table})")}
-                    if col not in cols:
-                        self._con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
             self._con.executescript(SCHEMA.read_text())
+            for table, col, typ in MIGRATIONS:          # new and existing databases alike
+                if col not in {r[1] for r in self._con.execute(f"PRAGMA table_info({table})")}:
+                    self._con.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
             if not self._con.execute("SELECT 1 FROM antennas LIMIT 1").fetchone():
                 self._con.executemany(
                     "INSERT INTO antennas VALUES (?, ?, ?, ?, ?, ?, ?)", DEFAULT_ANTENNAS)
+            if self._con.execute("PRAGMA user_version").fetchone()[0] < 1:      # once: the user may delete it
+                self._con.execute("INSERT OR IGNORE INTO antennas VALUES (?, ?, ?, ?, ?, ?, ?)", LOAD)
+                self._con.execute("PRAGMA user_version = 1")
             self._con.commit()
 
     def _q(self, sql: str, args=()) -> list[dict]:
@@ -77,7 +100,7 @@ class Store:
 
     def antennas_for(self, freq_hz: float) -> list[dict]:
         """Antennas whose range covers freq_hz (the basis for recommendations)."""
-        return self._q("SELECT * FROM antennas WHERE freq_min_hz <= ? AND ? <= freq_max_hz "
+        return self._q("SELECT * FROM antennas WHERE freq_min_hz <= ? AND ? <= freq_max_hz AND id NOT LIKE 'load-%' "
                        "ORDER BY freq_max_hz - freq_min_hz", (freq_hz, freq_hz))
 
     def upsert_antenna(self, a: dict) -> None:
@@ -93,20 +116,34 @@ class Store:
 
     # --- recordings -----------------------------------------------------
     def add_recording(self, rec: SigMFRecording) -> int:
+        """Register a file (or refresh its row). Gives it its permanent ID if it has none, and recognises a file
+        that was renamed or moved outside Tayf by that ID: same row, new path."""
         s = rec.settings
         meta = str(rec.meta_path.resolve())
+        row = self._q("SELECT uid FROM recordings WHERE meta_path = ?", (meta,))
+        if add_ids(rec.meta, row[0]["uid"] if row else None):
+            try:
+                write_json(rec.meta_path, rec.meta)
+            except OSError:                         # a read-only file outside Tayf: the ID stays in the database
+                pass
+        uid = rec.recording_id
+        if not row:
+            for r in self._q("SELECT id, meta_path FROM recordings WHERE uid = ?", (uid,)):
+                if not Path(r["meta_path"]).exists():
+                    self._x("UPDATE recordings SET meta_path = ? WHERE id = ?", (meta, r["id"]))
+                    break
         self._x(
             "INSERT INTO recordings (meta_path, name, center_freq_hz, sample_rate_hz, datatype, "
-            "n_samples, duration_s, start_time, antenna_id, comparable, description, added_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(meta_path) DO UPDATE SET center_freq_hz=excluded.center_freq_hz, "
+            "n_samples, duration_s, start_time, antenna_id, comparable, description, added_at, uid) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(meta_path) DO UPDATE SET uid=excluded.uid, name=excluded.name, antenna_id=excluded.antenna_id, center_freq_hz=excluded.center_freq_hz, "
             "sample_rate_hz=excluded.sample_rate_hz, n_samples=excluded.n_samples, "
             "duration_s=excluded.duration_s, comparable=excluded.comparable, "
             "description=excluded.description",
             (meta, rec.name, s.center_freq_hz, s.sample_rate_hz, rec.datatype, rec.n_samples,
              rec.duration_s, rec.start_time.isoformat(),
              s.antenna_id if self._antenna_exists(s.antenna_id) else None,
-             int(rec.comparable), rec.description, utc_now().isoformat()))
+             int(rec.comparable), rec.description, utc_now().isoformat(), uid))
         return self._q("SELECT id FROM recordings WHERE meta_path = ?", (meta,))[0]["id"]
 
     def _antenna_exists(self, antenna_id: str | None) -> bool:
@@ -119,12 +156,57 @@ class Store:
         rows = self._q("SELECT * FROM recordings WHERE id = ?", (recording_id,))
         return rows[0] if rows else None
 
+    def move_file(self, old: str | Path, new: str | Path) -> None:
+        """A recording or capture was renamed or moved: same rows (and IDs), new path and name."""
+        a, b = str(Path(old).resolve()), str(Path(new).resolve())
+        name = Path(new).name.removesuffix(".sigmf-meta")
+        desc = json.loads(Path(new).read_text())["global"].get("core:description", "")
+        if a != b:                                  # a row a folder scan may have added in between
+            for r in self._q("SELECT id FROM recordings WHERE meta_path = ?", (b,)):
+                self.forget_recording(r["id"])
+        self._x("UPDATE recordings SET meta_path = ?, name = ?, description = ? WHERE meta_path = ?", (b, name, desc, a))
+        self._x("UPDATE observations SET iq_meta_path = ? WHERE iq_meta_path = ?", (b, a))
+
+    def recording_paths(self, uid: str) -> list[Path]:
+        """Where the recording with this permanent ID is now (more than one if the user copied it)."""
+        return [Path(r["meta_path"]) for r in self._q("SELECT meta_path FROM recordings WHERE uid = ? ORDER BY id", (uid,))
+                if Path(r["meta_path"]).exists()]
+
+    def observations_using(self, uid: str | None) -> list[int]:
+        return [r["id"] for r in self._q("SELECT id FROM observations WHERE raw_recording_id = ? OR in_recording_id = ? ORDER BY id",
+                                         (uid, uid))] if uid else []
+
+    def observation(self, oid: int) -> dict | None:
+        rows = self._q("SELECT * FROM observations WHERE id = ?", (oid,))
+        return rows[0] if rows else None
+
+    def observations(self) -> list[dict]:
+        return self._q("SELECT * FROM observations ORDER BY id")
+
+    def relink_captures(self, files) -> int:
+        """Saved captures renamed or moved outside Tayf: found again by the observation number in their header."""
+        lost = {r["id"] for r in self._q("SELECT id, iq_meta_path FROM observations WHERE iq_meta_path IS NOT NULL")
+                if not Path(r["iq_meta_path"]).exists()}
+        n = 0
+        for p in files if lost else []:
+            oid = json.loads(Path(p).read_text())["global"].get("tayf:observation_id")
+            if oid in lost and Path(p).parent.name == "captures":
+                self.set_observation_iq(oid, str(Path(p).resolve()))
+                n += 1
+        return n
+
+    def update_observation(self, oid: int, **cols) -> None:
+        self._x(f"UPDATE observations SET {', '.join(f'{c} = ?' for c in cols)} WHERE id = ?", (*cols.values(), oid))
+
+    def forget_recording(self, rid: int) -> None:
+        self._x("UPDATE sessions SET recording_id = NULL WHERE recording_id = ?", (rid,))
+        self._x("DELETE FROM recordings WHERE id = ?", (rid,))
+
     def prune_missing_recordings(self) -> int:
         """Forget recordings whose files no longer exist (moved or deleted)."""
         gone = [r["id"] for r in self._q("SELECT id, meta_path FROM recordings") if not Path(r["meta_path"]).exists()]
         for rid in gone:
-            self._x("UPDATE sessions SET recording_id = NULL WHERE recording_id = ?", (rid,))
-            self._x("DELETE FROM recordings WHERE id = ?", (rid,))
+            self.forget_recording(rid)
         return len(gone)
 
     def scan_folder(self, folder: str | Path) -> int:
@@ -234,6 +316,10 @@ class Store:
                       (session_id, pid, t, f, bw, m["offset_hz"], m["snr_db"], m["power_dbfs"],
                        m["noise_dbfs_hz"], status, antenna if self._antenna_exists(antenna) else None,
                        json.dumps(settings), json.dumps(health) if health else None, origin, json.dumps(m)))
+        p = prediction_of(m)
+        self.update_observation(oid, freq_lower_hz=m.get("f_lo_hz"), freq_upper_hz=m.get("f_hi_hz"),
+                                edges_basis="measured" if m.get("f_lo_hz") is not None else None,
+                                predicted_label=p["label"], predicted_score=p["score"], predicted_status=p["status"], predicted_model=p["model"])
         h = self.history_for(f, bw, origin)
         return oid, {**h, "status": status, "changes": diff, "previous": prev, "now": now}
 
@@ -263,6 +349,14 @@ class Store:
             status = "changed" if diff else "known"
         return {**h, "status": status, "changes": diff, "now": now, "saved": False}
 
+    def set_observation_source(self, oid: int, src: dict | None, note: str | None = None) -> None:
+        """src: tayf.store.source.describe(...); None: the raw samples were not kept (note says why)."""
+        s = src or {"kind": "none"}
+        r = s.get("in_recording") or {}
+        self.update_observation(oid, raw_link=s["kind"], raw_recording_id=s.get("recording_id"), raw_segment_id=s.get("segment_id"),
+                                raw_sample_start=s.get("sample_start"), raw_sample_end=s.get("sample_end"), raw_sha256=s.get("sha256"), raw_note=note,
+                                in_recording_id=r.get("recording_id"), in_recording_start=r.get("sample_start"))
+
     def set_observation_iq(self, observation_id: int, meta_path: str) -> None:
         self._x("UPDATE observations SET iq_meta_path = ? WHERE id = ?", (meta_path, observation_id))
 
@@ -273,6 +367,14 @@ class Store:
         firsts = [x for x in ((prof or {}).get("first_seen"), seen["first_seen"]) if x]
         return {"profile": prof, "previous": self.observations_of(prof["id"], 10) if prof else [],
                 "detector": seen, "first_seen": min(firsts) if firsts else None}
+
+
+def prediction_of(m: dict) -> dict:
+    """The modulation estimate of an inspection, as a prediction (never a label)."""
+    mod = m.get("modulation") or {}
+    status = mod.get("status")                      # "verified" here means a signal check passed, not that a person did
+    return {"label": mod.get("decision"), "score": mod.get("confidence"),
+            "status": "signal check passed" if status == "verified" else status, "model": mod.get("model")}
 
 
 def _iso(t: float) -> str:

@@ -41,7 +41,7 @@ def main() -> None:
     lb.add_argument("recording"); lb.add_argument("--label", required=True)
     lb.add_argument("--session", help="dd-mm-yyyy-place[-note]; default: the session folder the file is in")
     lb.add_argument("--f", type=float, required=True); lb.add_argument("--bw", type=float, required=True)
-    lb.add_argument("--condition", default="source on", help="source on | source off | empty band | 50 ohm load")
+    lb.add_argument("--condition", help="source on | source off | empty band | 50 ohm load (default: what you said when naming the recording, else source on)")
     lb.add_argument("--source", default=""); lb.add_argument("--config", default="")
     lb.add_argument("--twin", help="the source-off recording"); lb.add_argument("--distance", type=float)
     lb.add_argument("--family"); lb.add_argument("--notes", default="")
@@ -80,6 +80,8 @@ def main() -> None:
     dt = sub.add_parser("detect", help="Find the signals in a whole recording (every sample) and print them")
     dt.add_argument("recording"); dt.add_argument("--min-snr", type=float, default=6.0, help="dB over the local floor")
     dt.add_argument("--nfft", type=int, default=2048); dt.add_argument("--json", help="also write the full result here")
+    ob = sub.add_parser("observations", help="Every saved observation: where its raw samples are, checked against their hash")
+    ob.add_argument("--data", default=str(DATA_DIR))
 
     a = p.parse_args()
     if a.cmd == "serve":
@@ -87,6 +89,18 @@ def main() -> None:
         from .api.app import create_app
         print(f"Tayf data folder (database, recordings, observations): {Path(a.data).resolve()}")
         uvicorn.run(create_app(a.data), host=a.host, port=a.port)
+    elif a.cmd == "observations":
+        from .store import source
+        from .store.db import Store
+        from .store.layout import Layout
+        store, lay = Store(Path(a.data) / "tayf.db"), Layout(a.data)
+        for o in store.observations():
+            s = source.status(store, lay, o["id"])
+            edges = "edges not known" if s["freq_lower_hz"] is None else f"{s['freq_lower_hz'] / 1e6:.6f} to {s['freq_upper_hz'] / 1e6:.6f} MHz"
+            print(f"#{o['id']:<4d} {edges:32s} " + (f"samples {s['sample_start']} to {s['sample_end']} of {Path(s['file']).name.removesuffix('.sigmf-meta')}: same samples"
+                  if s["available"] else f"no raw samples: {s['reason']}")
+                  + (f"; also in the recording {Path(s['full_recording']['file']).name.removesuffix('.sigmf-meta')} from sample {s['full_recording']['sample_start']}"
+                     if s["kind"] == "live capture" and s["full_recording"]["available"] else ""))
     elif a.cmd == "detect":
         import json as _json
         from .core.sigmf_io import SigMFRecording

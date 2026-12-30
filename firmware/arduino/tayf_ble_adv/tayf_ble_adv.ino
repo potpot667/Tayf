@@ -33,6 +33,11 @@ void setup() {
 }
 
 void loop() {
-  delay(5000);
-  Serial.printf("TAYF-BLE: still advertising (%lu s)\n", (unsigned long)(millis() / 1000));
+  rgbLedWrite(RGB_BUILTIN, 0, 0, 20);   // dim blue: running
+  delay(100);
+  rgbLedWrite(RGB_BUILTIN, 0, 0, 0);
+  delay(900);
+  static int n = 0;
+  if (++n % 5 == 0) Serial.printf("TAYF-BLE: still advertising (%lu s)\n", (unsigned long)(millis() / 1000));
 }
+

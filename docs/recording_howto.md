@@ -1,14 +1,13 @@
 # Recording and labelling on your own (quick how-to)
 
-The whole loop: **record → check → label → rebuild → notebook 08**. Run every command from the Radioconda prompt in the project folder, after `conda activate tayf`.
+The whole loop: **record → name → check → label → rebuild → notebook 08**. Run every command from the Radioconda prompt in the project folder, after `conda activate tayf`.
 
 ---
 
 ## 1 · Before you go
 - Bring the HackRF, the right antenna (table below) and the laptop.
 - Start Tayf: `python -m tayf serve`, then open http://127.0.0.1:8000.
-- Click **📁 Recording session** and type the **place** and a **note** (antenna and placement), e.g. place `airport`, note `whip-car`. That gives `18-11-2026-airport-whip-car`. Everything you record now goes into `data/sessions/<that ID>/`.
-- Open a notes file and keep **one line per recording** (sheet below).
+- Click **📁 Recording session** and type the **place** and a **note** (antenna and placement), e.g. place `airport`, note `whip-car`. That gives `18-11-2026-airport-whip-car`. Everything you record now goes into `data/sessions/<that ID>/`. **One folder for the whole sitting**: a new one only when the place or the antenna changes.
 
 ## 2 · Recording
 1. **Find the signal:** use **Scan** with a preset, or type a frequency range. Turn on **peak hold**, wait, and click the signal → **Open live here**.
@@ -16,16 +15,10 @@ The whole loop: **record → check → label → rebuild → notebook 08**. Run 
 3. **Gain:** click **Receiver Check** with the signal present, then **Apply**. Don't change the gain during the recordings of one comparison.
 4. **Sample rate:** **10 MS/s** for most signals; **20 MS/s** only for Wi-Fi/BLE (2.4 GHz).
 5. **Record:**
-   - **Steady signals** (FM, a beacon, ATIS): click **Record**, 10 s, then **Stop**. 10 s at 10 MS/s ≈ 200 MB.
+   - **Steady signals** (FM, a beacon, ATIS): set the timer beside **Record** to 10 s and press it. 10 s at 10 MS/s ≈ 200 MB.
    - **Bursty signals** (ATC voice, key fob, walkie-talkie): select the signal, tick **Wait for burst + Keep waiting**, and leave it. Each burst becomes a **capture**. Save the ones you want with **☆ Save observation**.
 6. **Make a twin:** record the same span **with the source off** (or a moment with no transmission), with the same settings. That proves the signal is yours.
-7. **Write the line** in your sheet.
-
-**Sheet (one line per recording):**
-```
-time      | file (time in the name) | signal & freq       | label | distance | gains (LNA/VGA) | antenna | what else is on air
-21:05:10  | 2026-11-18_21-05-10_... | ATIS 1xx.xxx MHz    | AM    | 2 km     | 32/24           | whip    | ATC bursts nearby
-```
+7. **Fill in the form** that opens after each recording: name, signal, source on or off, distance, remarks. **Same as last** copies everything but the name. If it says **Record this one again**, fix what it names and repeat while the setup still stands.
 
 **Settings per source:**
 
@@ -61,8 +54,9 @@ Read the output:
 
 ## 4 · Labelling
 ```
-python -m tayf ml-label <file>.sigmf-meta --label <CLASS> --f <f_center_hz> --bw <width Hz> --distance <m> --source "<what transmitted>" --twin <off-file>.sigmf-meta --notes "<anything special>"
+python -m tayf ml-label <file>.sigmf-meta --label <CLASS> --f <f_center_hz> --bw <width Hz> --twin <off-file>.sigmf-meta --notes "<anything special>"
 ```
+The source, distance and condition come from the form; add `--source`, `--distance` or `--condition` only to say something else.
 - **Classes:** `Noise AM WBFM NBFM OOK 2FSK GFSK GMSK BPSK QPSK 16QAM OFDM`. Held out (they test "Unknown"): `DSSS OQPSK-HS 4FSK-dPMR`.
 - **Noise:** use `--label Noise --condition "empty band"` (or `"source off"`).
 - **A source you don't control** (airport, broadcaster, marine): it's fine, it's a known service. Add `--unverified` only if you're **not sure** what it is.
@@ -88,4 +82,4 @@ This takes ~8 min. Then open `notebooks/08_ml_journey.ipynb` → **Run All**. A 
 - **Signal right at the tuned frequency:** `lo_in_channel` is true. Type the frequency so the signal sits ≥ 2× its width away from the LO (Tayf's LO = typed + 10 % of the rate).
 - **Clipping** (`clip_pct` > 0.01): the source is too close or the gain too high. Lower the VGA 4–6 dB, or step back.
 - **Recording with no session chosen:** the files go to `data/unsorted/`. Choose the session first.
-- **Forgot the sheet line:** the file name has the time; write it down right away, while you remember the distance.
+- **Pressed Later in the form:** the library marks the file "not named yet". Use **Edit** while you still remember the distance.

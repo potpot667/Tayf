@@ -8,7 +8,7 @@ const api = async (path, opts = {}) => {
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || res.statusText);
+  if (!res.ok) throw Object.assign(new Error(data.detail || res.statusText), { data });
   return data;
 };
 
@@ -289,6 +289,8 @@ function drawSpectrum() {
     ctx.fillStyle = `rgb(${col})`; ctx.textAlign = "left";
     ctx.fillText(S.armed ? "armed" : "selected", x1 + 3 * b.r, b.y + 12 * b.r);
   }
+  drawStations(ctx, b, xOf, fLo, fHi, css);
+  drawListenMarker(ctx, b, xOf, css);
   // Live: the frequency you tuned to (the LO sits offset_hz away from it)
   if (S.status?.mode === "live") {
     const tuned = S.pending ? S.pending.tuned : S.status.tuned_hz;
@@ -552,11 +554,13 @@ function connectWs() {
 function setStatus(st) {
   const prevId = S.status?.session_id;
   S.status = st;
+  showListen(st.listen);
+  loadStations(st.stations_rev);
   const badge = $("session-badge");
   badge.textContent = st.active ? `Session ${st.session_id}: ${st.mode}` : "No session";
   badge.classList.toggle("on", !!st.active);
   // a simulated radio or a synthetic recording must never pass for real signals
-  const fake = st.active && /Simulated|synthetic/i.test(st.settings?.hardware || "");
+  const fake = st.active && /Simulated|synthetic/i.test(`${st.settings?.hardware || ""} ${st.name || ""}`);
   $("session-badge2").textContent = st.active ? st.mode + (fake ? (st.mode === "recording" ? " · synthetic" : " · simulated") : "") : "";
   $("session-badge2").classList.toggle("sim", !!fake);
   $("session-badge2").dataset.tip = fake ? "Not a real radio: the Simulated HackRF (used when no HackRF is found) or a synthetic test recording. Its signals are made up." : "";
@@ -661,12 +665,12 @@ function showRecording(st) {
   info.classList.toggle("on", !!rec);
   if (rec) {
     btn.innerHTML = "&#9632; Stop";
-    info.textContent = `REC ${rec.seconds.toFixed(1)} s · ${rec.mbytes.toFixed(1)} MB · ` +
+    info.textContent = `REC ${rec.seconds.toFixed(1)}${rec.limit_s ? " of " + rec.limit_s : ""} s · ${rec.mbytes.toFixed(1)} MB · ` +
       `${rec.segments} segment${rec.segments > 1 ? "s" : ""}` +
       (rec.dropped_samples ? ` · ${rec.dropped_samples} samples lost (disk too slow)` : "") +
       " · changing the sample rate stops the recording";
   } else {
-    btn.innerHTML = "&#9679; Record";
+    btn.innerHTML = '<span class="rdot">&#9679;</span> Record';
     const s = st.last_saved;
     info.textContent = s ? `Saved ${s.name} (${s.seconds} s, ${s.mbytes} MB) in ${s.session ? "session " + s.session : "unsorted (no recording session set)"}.` : "";
   }
@@ -689,7 +693,10 @@ $("sel-speed").onchange = (e) => control({ speed: parseFloat(e.target.value) });
 $("sel-nfft").onchange = (e) => control({ nfft: parseInt(e.target.value) });
 $("chk-dc").onchange = (e) => control({ dc_remove: e.target.checked });
 $("btn-rec").onclick = async () => {
-  try { setStatus(await api("/api/session/record", { method: "POST", body: { on: !S.status?.recording } })); }
+  const on = !S.status?.recording;
+  if (on && !(await folderStillRight())) return;
+  const seconds = on && parseFloat($("rec-secs").value) || null;
+  try { setStatus(await api("/api/session/record", { method: "POST", body: { on, seconds } })); }
   catch (e) { alert(e.message); }
 };
 
@@ -719,7 +726,7 @@ function sendPending(now = false) {
 }
 const tuneTo = (hz) => { setPending(hz); sendPending(true); };
 const currentTuned = () => (S.pending ? S.pending.tuned : S.status.tuned_hz);
-$("in-freq").onchange = (e) => { const v = parseFloat(e.target.value); if (!isNaN(v)) tuneTo(v * 1e6); };
+$("in-freq").onchange = (e) => { const v = parseFloat(e.target.value); if (!isNaN(v)) { tuneTo(v * 1e6); followTo(v * 1e6); } };
 $("sel-rate").onchange = (e) => control({ sample_rate_hz: parseFloat(e.target.value) });
 $("chk-amp").onchange = (e) => control({ amp: e.target.checked });
 $("sel-lna").onchange = (e) => control({ lna_db: parseInt(e.target.value) });
@@ -751,6 +758,7 @@ for (const id of ["cv-spectrum", "cv-waterfall"]) {
   const cv = $(id);
   cv.addEventListener("mousedown", (e) => {
     if (!S.status?.active || !S.frame || e.button !== 0) return;
+    if (onListenMarker(cv, e)) { S.markDrag = { cv }; e.preventDefault(); return; }
     const [vLo, vHi] = viewSpan();
     S.drag = { cv, x0: e.clientX, moved: false, start: S.status.mode === "live" ? currentTuned() : null,
                c0: (vLo + vHi) / 2, hzPerPx: (vHi - vLo) / plotBox(cv).w * (window.devicePixelRatio || 1) };
@@ -769,16 +777,18 @@ for (const id of ["cv-spectrum", "cv-waterfall"]) {
     const base = Math.round(currentTuned() / step) * step;
     setPending(base + (e.deltaY < 0 ? step : -step));
     sendPending();
+    followTo(S.pending.tuned);
   }, { passive: false });
 }
 window.addEventListener("mousemove", (e) => {
+  if (S.markDrag) return dragListenMarker(e);
   const d = S.drag;
   if (!d) return;
   const dx = e.clientX - d.x0;
   if (Math.abs(dx) > 3) d.moved = true;
   if (!d.moved) return;
   if (!S.zoom) {
-    if (d.start != null) { setPending(d.start - dx * d.hzPerPx); sendPending(); }   // live, full span: tune
+    if (d.start != null) { setPending(d.start - dx * d.hzPerPx); sendPending(); followTo(S.pending.tuned); }   // live, full span: tune
     return;
   }
   // Zoomed: pan the view. Live: if that leaves what the radio receives, retune by the overshoot.
@@ -791,15 +801,18 @@ window.addEventListener("mousemove", (e) => {
     const [bLo, bHi] = baseSpan();                    // recordings and scans: stay inside the data
     S.zoom.c = Math.min(Math.max(S.zoom.c, bLo + S.zoom.w / 2), bHi - S.zoom.w / 2);
   }
+  { const [a, z] = viewSpan(); followTo((a + z) / 2); }
   scheduleDraw();
 });
 window.addEventListener("mouseup", (e) => {
+  if (S.markDrag) { S.markDrag = null; return; }
   const d = S.drag;
   if (!d) return;
   d.cv.classList.remove("dragging");
   S.drag = null;
   if (!d.moved && S.status?.mode !== "scan") {          // a click selects the frequency
     selectAt(hzAtMouse(d.cv, e));
+    if (L.on) moveListen(S.lockedVal * 1e6, parseFloat($("insp-bw").value));      // heard: go on there at once
     S.pickMode = false; $("insp-pick").classList.remove("active");
     S.pending = null;
     return;
@@ -823,7 +836,8 @@ $("cv-overview").onclick = (e) => {
 for (const id of ["cv-spectrum", "cv-waterfall"]) {
   const cv = $(id);
   cv.onmousemove = (e) => {
-    if (!S.frame || S.drag) return;
+    if (!S.frame || S.drag || S.markDrag) return;
+    cv.classList.toggle("on-marker", onListenMarker(cv, e));
     const hz = hzAtMouse(cv, e), i = Math.round((hz - S.frame.f0) / S.frame.df);
     S.cursorHz = hz;
     previewAt(hz);
@@ -834,7 +848,7 @@ for (const id of ["cv-spectrum", "cv-waterfall"]) {
   cv.onmouseleave = () => { S.cursorHz = null; endPreview(); scheduleDraw(); };
   cv.addEventListener("dblclick", (e) => {                       // live: double-click tunes
     if (S.status?.mode !== "live" || !S.frame) return;
-    setPending(hzAtMouse(cv, e)); sendPending(true);
+    setPending(hzAtMouse(cv, e)); sendPending(true); followTo(S.pending.tuned);
   });
 }
 window.addEventListener("resize", scheduleDraw);            // the waterfall redraws from its rows
@@ -1049,6 +1063,7 @@ $("cand-table").onclick = (e) => {
   const t = (S.det?.tracks || []).find((x) => x.id === parseInt(row.dataset.track));
   if (!t) return;
   S.selTrack = t.id;
+  openSelPane();
   const [bLo, bHi] = baseSpan();
   const w = Math.min(bHi - bLo, Math.max(8 * t.bandwidth_hz, 64 * S.frame.df));
   S.zoom = w >= (bHi - bLo) * 0.999 ? null : { c: t.f_center_hz, w };
@@ -1206,6 +1221,7 @@ function showInspection(r) {
     ? r.hints.map((h) => `<span class="hint" data-tip="A rule-based hint, not a measurement. The Modulation estimate above is what the classifier says."><span class="tag">hint</span><b>${esc(h.name)}: ${esc(h.value)}</b><span class="basis">${esc(h.basis)}</span></span>`).join("")
     : '<span class="muted">No modulation hint (no symbol-rate line, no clear keying pattern).</span>';
   $("insp-notes").textContent = r.notes.join(" ");
+  $("insp-listen").classList.toggle("hidden", !found || !listenModeOf(r));
   showModulation(r);
   showHistory(r);
   S.tz = { key: r.series_key, full: r.views.time.full_ms, t0: 0, t1: r.views.time.full_ms, req: 0 };
@@ -1408,6 +1424,7 @@ async function runInspect(body) {
     if (t) setInspTarget(t.f_center_hz, Math.max(t.bandwidth_hz, t.max_bandwidth_hz));
   }
   S.inspectReq = body;
+  openSelPane();                                       // the progress bar is in the Selected signal panel
   const secs = parseFloat($("insp-secs").value);
   startProgress(secs);
   try {
@@ -1519,7 +1536,8 @@ function showHistory(r) {
     <table class="list"><thead><tr><th></th><th>Time</th><th>Centre</th><th data-tip="99 % occupied bandwidth.">OBW</th><th>SNR</th>
       <th data-tip="Only comparable between rows with the same antenna and gains (dBm needs calibration).">Power</th><th>Activity</th><th>Antenna · gains</th></tr></thead>
       <tbody>${rows}</tbody></table>
-    <div class="muted small">${r.saved ? `Saved as observation #${r.observation_id} with its I/Q (${fmtHz(r.fs_channel_hz, 1)} channel): ${esc(r.iq_path)}`
+    <div class="muted small">${r.saved ? `Saved as observation #${r.observation_id} with its I/Q (${fmtHz(r.fs_channel_hz, 1)} channel): ${esc(r.iq_path)}` +
+      (r.source ? `<br>Raw samples ${r.source.sample_start} to ${r.source.sample_end} of ${esc(r.source.segment_id)}` : "")
       : "Not saved: it stays in This session until the session ends. ☆ Save observation keeps it, with its I/Q, in your observations and this history."}</div>`;
 }
 // ---------- Receiver Check ----------
@@ -1618,9 +1636,11 @@ const ANT_INFO = {
   mag: { mount: "Magnetic base with coax lead", expect: "Real gain likely 2–5 dBi, not 12" },
   "mag-tall": { mount: "Large magnetic base with coax lead", expect: "Real gain a few dBi: 35 dBi is not possible at this size" },
   duck: { mount: "SMA, tilt-and-swivel joint", expect: "Resonant at 2.4 and 5 GHz; real gain ~2–5 dBi" },
+  load: { mount: "SMA, screwed on in place of the antenna", expect: "Only the receiver's own noise and its own lines: anything else seen is a false alarm" },
   generic: { mount: "–", expect: "–" },
 };
 function antennaKind(a) {
+  if (a.id.startsWith("load-")) return "load";
   const id = (a.id + " " + a.name).toLowerCase();
   if (id.includes("35dbi") || id.includes("35 dbi")) return "mag-tall";
   if (id.includes("mag-") || id.includes("magnetic") && !id.includes("whip")) return "mag";
@@ -1638,6 +1658,8 @@ function antennaSvg(a) {
   const sma = (y) => `<rect x="26" y="${y}" width="8" height="7" rx="1" fill="${gold}" stroke="#a07d2c"/>
     <rect x="27" y="${y + 7}" width="6" height="4" fill="${gold}" opacity="0.7"/>`;
   const shapes = {
+    load: `<rect x="21" y="38" width="18" height="24" rx="3" fill="${metal}" stroke="${edge}"/>
+      <text x="30" y="54" font-size="9" text-anchor="middle" fill="${rubber}">50Ω</text>${sma(63)}`,
     whip: `<line x1="30" y1="5" x2="30" y2="62" stroke="${metal}" stroke-width="1.4"/>
       <circle cx="30" cy="5" r="1.6" fill="${metal}"/>
       <path d="M27 62 h6 M27 60 h6 M27 58 h6 M27 56 h6" stroke="${edge}" stroke-width="1"/>
@@ -1738,7 +1760,7 @@ async function loadDataSession() {
   const cur = d.current;
   for (const id of ["ds-chip", "ds-chip2"]) {
     const el = $(id);
-    el.innerHTML = cur ? `&#128193; ${esc(cur.id)}` : "&#128193; No recording session";
+    el.innerHTML = cur ? `${ICON("folder")}<span>${esc(cur.id)}</span>` : `${ICON("folder")}<span>No data folder (unsorted)</span>`;
     el.classList.toggle("none", !cur);
   }
   $("ds-today").textContent = d.today;
@@ -1749,7 +1771,12 @@ async function loadDataSession() {
     : 'No session set: new files go into <b>unsorted</b>. Start one below.';
   $("ds-earlier").innerHTML = d.sessions.map((s) => `<option value="${esc(s.id)}">${esc(s.id)} (${s.recordings} rec, ${s.captures} capt)</option>`).join("")
     || "<option value=''>none yet</option>";
+  // keep what is chosen; otherwise the antenna in use, or the current folder's
+  const ant = $("ds-antenna").value || S.status?.antenna_id || $("live-antenna").value || cur?.antenna || "";
   $("ds-antenna").innerHTML = '<option value="">–</option>' + (S.antennas || []).map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("");
+  $("ds-antenna").value = ant;
+  if (!$("ds-place").value && cur) $("ds-place").value = cur.place;
+  $("ds-preview").textContent = dsPreview() || "–";
 }
 function toggleDsPop(show) {
   const pop = $("ds-pop");
@@ -1761,10 +1788,19 @@ $("ds-close").onclick = () => toggleDsPop(false);
 for (const id of ["ds-place", "ds-note"]) $(id).oninput = () => { $("ds-preview").textContent = dsPreview() || "–"; };
 async function setDataSession(body) {
   try { await api("/api/datasession", { method: "POST", body }); }
-  catch (e) { $("ds-err").textContent = e.message; return; }
+  catch (e) {
+    if (!e.data?.similar) { $("ds-err").textContent = e.message; return; }
+    const pick = await askUser("Use the folder you already have?", `<p>${esc(e.message)}</p>
+      <p class="muted">Training counts every folder as a separate test, so splitting one sitting would make the results look better than they are.
+      A new folder is right when the place, the antenna or its position changed.</p>`,
+      [...e.data.similar.slice(0, 3).map((id, i) => ({ value: id, label: `Continue ${id}`, primary: i === 0 })), { value: "new", label: "The setup changed: new folder" }]);
+    if (!pick) return;
+    return setDataSession(pick === "new" ? { ...body, anyway: true } : { id: pick });
+  }
+  $("ds-note").value = ""; $("ds-remarks").value = "";
   await loadDataSession(); toggleDsPop(false);
 }
-$("ds-start").onclick = () => setDataSession({ place: $("ds-place").value, note: $("ds-note").value,
+$("ds-start").onclick = () => !$("ds-antenna").value ? void ($("ds-err").textContent = "Choose the antenna (or the 50 Ω load): it is saved with every file.") : setDataSession({ place: $("ds-place").value, note: $("ds-note").value,
   antenna: $("ds-antenna").value || null, remarks: $("ds-remarks").value });
 $("ds-continue").onclick = () => $("ds-earlier").value && setDataSession({ id: $("ds-earlier").value });
 $("ds-stop").onclick = async () => { await api("/api/datasession", { method: "DELETE" }); await loadDataSession(); toggleDsPop(false); };
@@ -1773,10 +1809,11 @@ async function loadHome() {
   const [recs, ants, st] = await Promise.all([api("/api/recordings"), api("/api/antennas"), api("/api/status")]);
   $("rec-empty").classList.toggle("hidden", recs.length > 0);
   $("rec-table").querySelector("tbody").innerHTML = recs.map((r) => `
-    <tr><td>${esc(r.name)}<div class="muted small">&#128193; ${esc(r.folder || "")} · ${esc(r.description)}</div></td>
+    <tr><td>${esc(r.name)}<div class="muted small">${ICON("folder", "ico ico-s")} ${esc(r.folder || "")} · ${esc(recAbout(r))}${r.named ? "" : ' · <span class="warn">not named yet</span>'}</div>${
+      `<div class="rec-acts"><button class="mini-btn" data-open="${r.id}">Analyze</button>${r.editable ? `<button class="mini-btn" data-edit="${r.id}">Edit</button>` : ""}${r.deletable ? `<button class="mini-btn danger" data-del="${r.id}">Delete</button>` : ""}</div>`}</td>
     <td>${fmtHz(r.center_freq_hz)}</td><td>${fmtRate(r.sample_rate_hz)}</td><td>${fmtDur(r.duration_s)}</td>
-    <td>${esc(r.datatype)}</td><td>${r.comparable ? "comparable" : '<span class="muted">not comparable</span>'}</td>
-    <td><button data-open="${r.id}">Analyze</button></td></tr>`).join("");
+    <td>${esc(r.datatype)}</td><td>${recQuality(r)}</td>
+    </tr>`).join("");
   $("ant-table").querySelector("tbody").innerHTML = ants.map((a) => `
     <tr data-ant="${esc(a.id)}"><td class="ant-thumb">${antennaSvg(a)}</td><td>${esc(a.name)}</td><td>${fmtHz(a.freq_min_hz, 1)} – ${fmtHz(a.freq_max_hz, 1)}</td>
     <td>${a.gain_dbi == null ? "–" : a.gain_dbi + " dBi"}</td><td>${esc(a.uses)}</td><td class="muted">${esc(a.notes)}</td></tr>`).join("");
@@ -1799,6 +1836,8 @@ async function loadHome() {
 $("rec-table").onclick = (e) => {
   const id = e.target.dataset?.open;
   if (id) openRecording(parseInt(id)).catch((err) => alert(err.message));
+  if (e.target.dataset?.edit) openRecDialog(parseInt(e.target.dataset.edit));
+  if (e.target.dataset?.del) deleteRecording(parseInt(e.target.dataset.del));
 };
 $("btn-synth").onclick = async (e) => {
   e.target.disabled = true; e.target.textContent = "Generating…";
@@ -1941,12 +1980,12 @@ $("btn-tune-sel").onclick = () => { const t = inspTarget(); if (t) tuneTo(t.f_hz
 function showSigMini() {
   const tr = S.det?.tracks || [];
   const el = $("sig-mini");
-  if (!S.det?.on) { el.innerHTML = '<div class="empty">Detection is off (More settings).</div>'; return; }
+  if (!S.det?.on) { el.innerHTML = '<div class="empty">Detection is off (Detect panel).</div>'; return; }
   if (!tr.length) { el.innerHTML = '<div class="empty">No signals yet.</div>'; return; }
   el.innerHTML = tr.slice(0, 12).map((t) => `
     <div class="sig-row${t.present ? "" : " gone"}${t.id === S.selTrack ? " sel" : ""}" data-track="${t.id}">
       <span class="dot"></span><span>${fmtHz(t.f_center_hz, 4)}</span><span class="snr">${t.max_snr_db.toFixed(0)} dB</span>
-      ${S.status?.mode === "scan" ? "" : `<button class="mini-btn" data-inspect="${t.id}" title="Inspect">&#128269;</button>`}</div>`).join("");
+      ${S.status?.mode === "scan" ? "" : `<button class="mini-btn" data-inspect="${t.id}" title="Inspect" aria-label="Inspect ${fmtHz(t.f_center_hz, 4)}">${ICON("search")}</button>`}</div>`).join("");
   const sel = tr.find((t) => t.id === S.selTrack);
   $("sel-info").innerHTML = sel ? `Signal #${sel.id} · ${fmtHz(sel.bandwidth_hz, 1)} wide · SNR ${sel.max_snr_db.toFixed(1)} dB · ${sel.seen ? fmtSeen(sel.seen) : ""}` : "";
 }
@@ -1965,15 +2004,35 @@ $("sig-mini").onclick = (e) => {
 };
 
 // ================= Home: three buttons, one panel at a time =================
+// The sidebar picks a group (Live, Scan, Recording, RF Reference); the right pane shows
+// one panel: a preview, a setup form, the recording hub, import, library or reference.
+// Opening a panel never starts a session: only the forms' Start buttons do.
+const HOME_ALIAS = { "home-ant": "home-ref" };       // panel names saved by older versions
 function openHomePanel(id) {
+  id = HOME_ALIAS[id] || id;
+  if (!id || !$(id) || !$(id).classList.contains("home-panel")) id = "home-live-intro";   // fresh entry: Live first
   for (const el of document.querySelectorAll(".home-panel")) el.classList.toggle("hidden", el.id !== id);
-  for (const b of document.querySelectorAll("#home [data-open]")) b.classList.toggle("active", b.dataset.open === id);
-  try { localStorage.setItem("tayf.homePanel", id || ""); } catch (e) { /* private mode */ }
+  const group = $(id).dataset.group;
+  for (const b of document.querySelectorAll("#home button[data-group]")) {
+    const on = b.dataset.group === group;
+    b.classList.toggle("active", on);
+    if (on) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+  }
+  try { localStorage.setItem("tayf.homePanel", id); } catch (e) { /* private mode */ }
+  refreshSetup();
+  return $(id);
 }
 for (const b of document.querySelectorAll("#home [data-open]")) {
-  b.onclick = () => openHomePanel(b.classList.contains("active") ? null : b.dataset.open);
+  b.onclick = () => {
+    const from = document.querySelector("#home .home-panel:not(.hidden)")?.id;
+    const panel = openHomePanel(b.dataset.open);
+    if (!b.closest(".home-main")) return;            // sidebar: focus stays in the sidebar
+    // Back returns focus to the button that opened the panel we left; otherwise the new heading
+    const ret = from && panel.querySelector(`[data-open="${from}"]`);
+    (b.classList.contains("back") && ret ? ret : panel.querySelector("h1"))?.focus({ preventScroll: true });
+  };
 }
-try { const last = localStorage.getItem("tayf.homePanel"); if (last && $(last)) openHomePanel(last); } catch (e) { /* none */ }
+try { openHomePanel(localStorage.getItem("tayf.homePanel")); } catch (e) { openHomePanel(null); }
 
 // ================= v5: choose by hovering, inspection window, progress =================
 // The detected signal under a frequency, if any: a click there takes its centre and width.
@@ -2004,6 +2063,7 @@ function selectAt(hz) {
   showCandidates(true);
   // keep previewing while the mouse stays on the plot
   S.previewing = true; S.lockedVal = $("insp-f").value; $("insp-f").classList.add("preview");
+  openSelPane();
   scheduleDraw();
 }
 $("insp-f").addEventListener("change", () => { S.lockedVal = $("insp-f").value; S.selTrack = null; scheduleDraw(); });
@@ -2061,7 +2121,7 @@ function startProgress(secs) {
 function stopProgress(error) {
   clearInterval(progTimer);
   $("insp-go").disabled = false;
-  $("insp-go").innerHTML = "&#128269; Inspect";
+  $("insp-go").innerHTML = "Inspect";
   const el = $("insp-progress");
   if (error) { el.classList.add("err"); el.querySelector(".bar").classList.remove("indet"); el.querySelector(".ptext").textContent = error; }
   else el.classList.add("hidden");
@@ -2152,13 +2212,14 @@ function suggestAntenna(hz) {
   const cur = S.antennas.find((a) => a.id === S.status?.antenna_id);
   const ok = (a) => a && hz >= a.freq_min_hz && hz <= a.freq_max_hz;
   if (ok(cur)) return null;
-  return S.antennas.filter(ok).sort((a, b) => (a.freq_max_hz - a.freq_min_hz) - (b.freq_max_hz - b.freq_min_hz))[0] || null;
+  return S.antennas.filter((a) => ok(a) && !a.id.startsWith("load-")).sort((a, b) => (a.freq_max_hz - a.freq_min_hz) - (b.freq_max_hz - b.freq_min_hz))[0] || null;
 }
 const _setSelection = setSelection;
 setSelection = function (sel) {
   _setSelection(sel);
   S.goLiveAntenna = null;
   if (!sel) return;
+  openSelPane();
   const sug = suggestAntenna(sel.hz);
   if (sug) {
     $("scan-sel").insertAdjacentHTML("beforeend", `<div class="ant-sug"><span class="alert-chip">Current antenna not rated here</span> <button class="mini-btn" id="use-sug">Use ${esc(sug.name)} for live</button></div>`);
@@ -2192,7 +2253,7 @@ async function loadSessionList() {
   $("sess-list").innerHTML = rows.length ? rows.map((x) => `
     <div class="sess-row${x.key === open ? " open" : ""}${x.found ? "" : " nosig"}" data-key="${x.key}" title="Open this inspection">
       <span class="st${x.saved ? " saved" : ""}">${x.saved ? "&#10003;" : x.found ? "&#9734;" : "–"}</span>
-      <span class="f">${fmtHz(x.f_hz, 4)}${x.trigger ? " ⏱" : ""}</span>
+      <span class="f">${fmtHz(x.f_hz, 4)}${x.trigger ? ` ${ICON("timer")}` : ""}</span>
       <span class="muted">${new Date(x.time).toLocaleTimeString([], { hour12: false })}</span>
       <span class="sub">${x.found ? [x.obw_hz && fmtHz(x.obw_hz, 1), x.activity, ["verified", "identified", "family", "rule"].includes(x.modulation_status) ? x.modulation : x.modulation_status === "unknown" ? "Unknown" : x.hint, x.status && (x.saved ? x.status : x.status + "?")].filter(Boolean).map(esc).join(" · ") : "no signal"}</span>
     </div>`).join("") : '<div class="empty">No inspections yet.</div>';
@@ -2202,3 +2263,779 @@ $("sess-list").onclick = async (e) => {
   if (!row) return;
   try { showInspection(await api(`/api/session/inspections/${row.dataset.key}`)); } catch (err) { alert(err.message); }
 };
+
+// ================= Presentation (redesign 2026-12): panes, setup, reference, library =================
+// Layout and disclosure only: no control request is sent from here except through the
+// existing handlers (a rail button or menu only shows controls; it never changes a setting).
+function ICON(name, cls = "ico") { return `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`; }
+
+// ---------- home: setup forms ----------
+// Gain summary of a collapsed "Gain settings" fold, read from the real amp/LNA/VGA fields
+// (they stay in the form, enabled, and are submitted as before); simulated radio named in words.
+function refreshSetup() {
+  for (const el of document.querySelectorAll(".gain-sum")) {
+    const f = $(el.dataset.for);
+    if (!f) continue;
+    el.textContent = `Amp ${f.amp.value === "1" ? "on" : "off"} · LNA ${f.lna_db.value || "–"} dB · VGA ${f.vga_db.value || "–"} dB`;
+  }
+  for (const el of document.querySelectorAll(".sim-note")) { const f = $(el.dataset.for); if (f) el.hidden = f.radio.value !== "sim"; }
+}
+for (const id of ["live-form", "scan-form"]) for (const ev of ["input", "change"]) $(id).addEventListener(ev, refreshSetup);
+for (const b of document.querySelectorAll(".fold-btn")) b.addEventListener("click", () => {
+  const open = b.getAttribute("aria-expanded") !== "true";
+  b.setAttribute("aria-expanded", String(open));
+  $(b.getAttribute("aria-controls")).hidden = !open;
+});
+{ const f = applyPresetToForm; applyPresetToForm = function (id) { f(id); refreshSetup(); }; }
+{
+  const f = checkDevice;
+  checkDevice = async function () {
+    try { return await f(); }
+    finally {
+      refreshSetup();
+      const st = $("dev-status");
+      st.parentElement.className = "dev-line " + (st.querySelector(".ok") ? "ok" : st.querySelector(".warn") ? "warn" : /in use/.test(st.textContent) ? "busy" : "");
+    }
+  };
+}
+
+// ---------- home: recording library (search and format filter run on the returned rows) ----------
+function applyRecFilter() {
+  const q = $("rec-search").value.trim().toLowerCase(), fmt = $("rec-format").value;
+  const rows = [...$("rec-table").tBodies[0].rows];
+  let shown = 0;
+  for (const r of rows) {
+    const ok = (!q || r.textContent.toLowerCase().includes(q)) && (!fmt || r.cells[4]?.textContent.trim() === fmt);
+    r.hidden = !ok;
+    shown += ok ? 1 : 0;
+  }
+  $("rec-nomatch").classList.toggle("hidden", !rows.length || shown > 0);
+  $("rec-table").classList.toggle("hidden", !rows.length || shown === 0);
+}
+function refreshRecFormats() {
+  const sel = $("rec-format"), cur = sel.value;
+  const fmts = [...new Set([...$("rec-table").tBodies[0].rows].map((r) => r.cells[4]?.textContent.trim()).filter(Boolean))].sort();
+  sel.innerHTML = '<option value="">All formats</option>' + fmts.map((f) => `<option${f === cur ? " selected" : ""}>${esc(f)}</option>`).join("");
+}
+new MutationObserver(() => { refreshRecFormats(); applyRecFilter(); }).observe($("rec-table").tBodies[0], { childList: true });
+$("rec-search").addEventListener("input", applyRecFilter);
+$("rec-format").addEventListener("change", applyRecFilter);
+
+// ---------- data folder (recording session) popover: placement, focus, Esc ----------
+function placePop(pop, anchor, alignRight = false) {
+  const r = anchor.getBoundingClientRect();
+  pop.style.position = "fixed"; pop.style.right = "auto";
+  const w = pop.offsetWidth, h = pop.offsetHeight;
+  let x = alignRight ? r.right - w : r.left;
+  x = Math.min(Math.max(8, x), window.innerWidth - w - 8);
+  let y = r.bottom + 6;
+  if (y + h > window.innerHeight - 8) y = Math.max(8, r.top - h - 6);
+  pop.style.left = x + "px"; pop.style.top = y + "px";
+}
+let dsOpener = null;
+{
+  const f = toggleDsPop;
+  toggleDsPop = function (show) {
+    const pop = $("ds-pop"), was = !pop.classList.contains("hidden");
+    if (show !== false && !was) dsOpener = document.activeElement;
+    f(show);
+    const now = !pop.classList.contains("hidden");
+    for (const id of ["ds-chip", "ds-chip2", "rec-name-session"]) $(id).setAttribute("aria-expanded", String(now));
+    if (now && !was) {
+      const chips = ["ds-chip", "ds-chip2", "rec-name-session"].map($);
+      const a = chips.includes(dsOpener) ? dsOpener : $("analysis").classList.contains("hidden") ? $("ds-chip") : $("ds-chip2");
+      placePop(pop, a, !!a.closest(".app-bar"));
+      setTimeout(() => $("ds-place").focus(), 0);
+    }
+    if (!now && was && dsOpener?.isConnected) dsOpener.focus();
+  };
+}
+$("rec-name-session").onclick = (e) => { e.stopPropagation(); toggleDsPop(true); };
+const mirrorLoc = () => { $("rec-loc").textContent = $("ds-chip").textContent.trim() || "–"; };
+new MutationObserver(mirrorLoc).observe($("ds-chip"), { childList: true, subtree: true, characterData: true });
+
+// ---------- RF reference: antennas, bands, modulation outcome states ----------
+function showRefTab(name) {
+  for (const t of document.querySelectorAll("[data-reftab]")) {
+    const on = t.dataset.reftab === name;
+    t.setAttribute("aria-selected", String(on)); t.tabIndex = on ? 0 : -1;
+    $(t.getAttribute("aria-controls")).hidden = !on;
+  }
+}
+for (const t of document.querySelectorAll("[data-reftab]")) {
+  t.onclick = () => showRefTab(t.dataset.reftab);
+  t.onkeydown = (e) => {
+    const tabs = [...document.querySelectorAll("[data-reftab]")], i = tabs.indexOf(t);
+    const j = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+    if (j == null) return;
+    e.preventDefault();
+    const n = tabs[(j + tabs.length) % tabs.length];
+    showRefTab(n.dataset.reftab); n.focus();
+  };
+}
+const ANT_ART = { "whip-5dbi": "whip-5dbi.png", "telescopic": "telescopic.png", "mag-12dbi": "mag-12dbi.png", "mag-35dbi": "mag-35dbi.png", "duck-8dbi": "duck-8dbi.png" };
+function showAntennaDetail(id) {
+  const a = S.antennas.find((x) => x.id === id) || S.antennas[0];
+  if (!a) { $("ant-detail").innerHTML = '<p class="muted">No antennas in the registry.</p>'; $("ant-pic").innerHTML = ""; return; }
+  $("ant-pick").value = a.id;
+  const info = ANT_INFO[antennaKind(a)], mid = Math.sqrt(a.freq_min_hz * a.freq_max_hz), qw = 75 / (mid / 1e6);
+  const inside = S.presets.filter((b) => b.id !== "all" && b.lo_hz >= a.freq_min_hz && b.hi_hz <= a.freq_max_hz);
+  // Supplied catalogue drawings (illustrative, by exact registry id); the generated drawing otherwise.
+  const art = ANT_ART[a.id];
+  $("ant-pic").classList.toggle("photo", !!art);
+  $("ant-pic").innerHTML = art
+    ? `<img src="/static/art/antennas/${art}" alt="Illustrative drawing of the ${esc(a.name)} (shape only; not to scale)">`
+    : antennaSvg(a);
+  $("ant-detail").innerHTML = `<h2>${esc(a.name)}</h2>
+    <dl class="facts">
+      <dt>Rated range</dt><dd>${fmtHz(a.freq_min_hz, 0)} – ${fmtHz(a.freq_max_hz, 1)}</dd>
+      <dt>Claimed gain</dt><dd>${a.gain_dbi == null ? "–" : a.gain_dbi + " dBi"} <span class="muted small">(maker's figure)</span></dd>
+      <dt>Expected performance</dt><dd>${esc(info.expect)}</dd>
+      <dt>Mount</dt><dd>${esc(info.mount)}</dd>
+      <dt>Quarter wave</dt><dd>${qw >= 1 ? qw.toFixed(2) + " m" : (qw * 100).toFixed(1) + " cm"} at ${fmtHz(mid, 0)} (mid-range)</dd>
+      <dt>Use for</dt><dd>${esc(a.uses || "–")}</dd>
+      ${a.notes ? `<dt>Notes</dt><dd>${esc(a.notes)}</dd>` : ""}
+    </dl>
+    <h3>Preset coverage</h3>
+    <p class="muted small">Band presets whose allocation lies inside the rated range (from the preset table, not a measurement).</p>
+    <div class="cover">${coverageSvg(a)}</div>
+    <ul class="cov-list">${inside.map((b) => `<li><span>${esc(b.name)}</span><span class="num">${fmtHz(b.lo_hz, 1)} – ${fmtHz(b.hi_hz, 1)}</span></li>`).join("") || '<li class="muted">No preset band lies fully inside the rated range.</li>'}</ul>`;
+}
+$("ant-pick").onchange = (e) => showAntennaDetail(e.target.value);
+$("ant-table").addEventListener("click", (e) => { const row = e.target.closest("tr[data-ant]"); if (row) showAntennaDetail(row.dataset.ant); });
+function bandRuler(b) {
+  const lo = Math.min(b.lo_hz, b.scan_lo_hz), hi = Math.max(b.hi_hz, b.scan_hi_hz), pad = (hi - lo) * 0.08;
+  const W = 600, x = (hz) => 10 + (W - 20) * (hz - (lo - pad)) / (hi - lo + 2 * pad);
+  return `<svg class="ruler" viewBox="0 0 ${W} 74" role="img" aria-label="Allocation ${fmtHz(b.lo_hz, 1)} to ${fmtHz(b.hi_hz, 1)}; scan ${fmtHz(b.scan_lo_hz, 1)} to ${fmtHz(b.scan_hi_hz, 1)}">
+    <line x1="10" y1="40" x2="${W - 10}" y2="40" stroke="#344252"/>
+    <rect x="${x(b.lo_hz)}" y="14" width="${Math.max(2, x(b.hi_hz) - x(b.lo_hz))}" height="14" fill="none" stroke="#F5B942" stroke-width="1.5"/>
+    <text x="${x(b.lo_hz)}" y="10" fill="#AAB8C8" font-size="11">allocation</text>
+    <rect x="${x(b.scan_lo_hz)}" y="34" width="${Math.max(2, x(b.scan_hi_hz) - x(b.scan_lo_hz))}" height="12" fill="#27E6E0" fill-opacity="0.55"/>
+    <text x="${x(b.scan_lo_hz)}" y="62" fill="#AAB8C8" font-size="11">scan ${esc(fmtHz(b.scan_lo_hz, 1))}</text>
+    <text x="${x(b.scan_hi_hz)}" y="62" fill="#AAB8C8" font-size="11" text-anchor="end">${esc(fmtHz(b.scan_hi_hz, 1))}</text>
+  </svg>`;
+}
+function showBand(id) {
+  const b = S.presets.find((x) => x.id === id) || S.presets[0];
+  if (!b) { $("band-detail").innerHTML = '<p class="muted">No band presets.</p>'; return; }
+  $("band-pick").value = b.id;
+  const ant = S.antennas.find((a) => a.id === b.antenna_id);
+  $("band-detail").innerHTML = `
+    <dl class="facts">
+      <dt>Allocation</dt><dd>${fmtHz(b.lo_hz, 3)} – ${fmtHz(b.hi_hz, 3)}</dd>
+      <dt>Scan bounds</dt><dd>${fmtHz(b.scan_lo_hz, 3)} – ${fmtHz(b.scan_hi_hz, 3)}</dd>
+      <dt>Bin width</dt><dd>${fmtHz(b.bin_hz, 0)}</dd>
+      <dt>Starting gains</dt><dd>LNA ${b.lna_db} dB · VGA ${b.vga_db} dB <span class="muted small">(preset starting point)</span></dd>
+      <dt>Suggested antenna</dt><dd>${esc(ant ? ant.name : b.antenna_id || "–")}</dd>
+    </dl>
+    ${bandRuler(b)}
+    <h3>Expected <span class="tag expected">preset notes, not a measurement</span></h3>
+    <p>${esc(b.expect)}</p>
+    <h3>Observed here ${b.verified ? '<span class="tag seen">seen in a real scan</span>' : '<span class="tag">not yet confirmed</span>'}</h3>
+    <p>${b.seen ? esc(b.seen) : '<span class="muted">No real scan has confirmed this band yet.</span>'}</p>
+    ${b.hint ? `<h3>Scan hint <span class="tag">not a confirmation</span></h3><p class="muted">${esc(b.hint)}</p>` : ""}
+    <p class="muted small">A preset says what to expect. Inspect a signal to estimate its modulation.</p>
+    <button type="button" id="band-use" class="primary">Use in Scan setup <svg class="ico"><use href="#i-arrow-r"/></svg></button>`;
+  $("band-use").onclick = () => {
+    $("scan-form").preset.value = b.id; applyPresetToForm(b.id);
+    openHomePanel("home-scan").querySelector("h1").focus({ preventScroll: true });
+  };
+}
+$("band-pick").onchange = (e) => showBand(e.target.value);
+// The classifier's classes and modulation families (a copy of tayf/ml/labels.py: MOD_CLASSES, MOD_FAMILIES).
+const MOD_FAMS = [
+  ["AM", "fam-am"], ["FM", "fam-fm"], ["FSK", "fam-fsk"], ["OOK", "fam-ook"],
+  ["PSK/QAM", "fam-psk"], ["OFDM", "fam-ofdm"], ["Noise", "fam-noise"],
+];
+const MOD_CLASSES = [
+  ["AM", "AM", "Amplitude modulation, double sideband with carrier (voice/audio).", "airband 118–137 MHz", true],
+  ["WBFM", "FM", "Wideband FM (broadcast, ~75 kHz deviation, ~180 kHz wide).", "FM broadcast 87.5–108 MHz", true],
+  ["NBFM", "FM", "Narrowband FM (voice, 2–5 kHz deviation, ~11 kHz wide).", "PMR446 walkie-talkies (if analogue)", true],
+  ["2FSK", "FSK", "Binary frequency-shift keying, continuous phase, rectangular pulses.", "433/868 MHz sensors", false],
+  ["GFSK", "FSK", "Gaussian-filtered FSK (BT 0.5, h 0.3–0.6), e.g. Bluetooth LE.", "ESP32-C5 BLE advertising 2402/2426/2480 MHz", true],
+  ["GMSK", "FSK", "Gaussian minimum-shift keying (BT 0.3, h 0.5), e.g. GSM.", "GSM 900 downlink (if still on air)", false],
+  ["OOK", "OOK", "On-off keying: a carrier switched on and off (bits as pulses).", "car key 314.35 MHz, 433.92 MHz remotes/sensors", true],
+  ["BPSK", "PSK/QAM", "Binary phase-shift keying, root-raised-cosine pulses.", "", false],
+  ["QPSK", "PSK/QAM", "Quadrature phase-shift keying, root-raised-cosine pulses.", "", false],
+  ["16QAM", "PSK/QAM", "16-point quadrature amplitude modulation, root-raised-cosine pulses.", "", false],
+  ["OFDM", "OFDM", "Orthogonal frequency-division multiplexing (many subcarriers), e.g. Wi-Fi a/g/n/ac/ax, LTE, DVB-T.", "ESP32-C5 Wi-Fi 2.4/5 GHz (20 MHz), routers", true],
+  ["Noise", "Noise", "No signal: receiver and antenna noise only (may hold receiver spurs).", "any empty channel, 50 ohm load", true],
+];
+{
+  const famCls = Object.fromEntries(MOD_FAMS);
+  $("mod-fams").innerHTML = MOD_FAMS.map(([f, c]) =>
+    `<span class="fam-chip ${c}"><i></i>${esc(f)}<b>${MOD_CLASSES.filter((m) => m[1] === f).length}</b></span>`).join("");
+  $("mod-classes").innerHTML = MOD_CLASSES.map(([name, fam, desc, where, real]) => `
+    <article class="mod-card ${famCls[fam]}">
+      <header><h3>${esc(name)}</h3><span class="fam-tag">${esc(fam)} family</span></header>
+      <p>${esc(desc)}</p>
+      <footer>
+        <span class="tag ${real ? "seen" : ""}">${real ? "real source" : "synthetic only"}</span>
+        ${where ? `<span class="where">${real ? "Real source" : "Possible real source"}: ${esc(where)}</span>` : ""}
+      </footer>
+    </article>`).join("");
+}
+$("mod-defs").innerHTML = '<dl class="facts mod-list">' + Object.entries(MOD_STATUS).map(([k, [label, d]]) =>
+  `<dt><span class="mod-tag st-${k}">${esc(label)}</span></dt><dd>${esc(d)}</dd>`).join("") + "</dl>" +
+  '<p class="muted small">Hints in the Inspector are rule-based interpretations with the evidence they rest on; the modulation estimate is what the classifier (or an independent check) says. Unknown is an answer, not a failure: the best guess is then shown as not claimed.</p>';
+function refreshReference() {
+  const ap = $("ant-pick"), cur = ap.value;
+  ap.innerHTML = S.antennas.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("");
+  showAntennaDetail(cur);
+  const bp = $("band-pick"), bcur = bp.value || "fm";
+  bp.innerHTML = S.presets.map((b) => `<option value="${esc(b.id)}">${esc(b.name)}${b.verified ? "" : " (to verify)"}</option>`).join("");
+  showBand(bcur);
+}
+{ const f = loadHome; loadHome = async function () { const r = await f(); refreshSetup(); try { refreshReference(); } catch (e) { console.error(e); } return r; }; }
+
+// ---------- analysis: rail + one receiver pane, selected-signal pane ----------
+const PANE_T = { source: "Source", gain: "Gain", antenna: "Antenna", display: "Display", detect: "Detect" };
+let paneOpener = null;
+const narrowLayout = () => window.innerWidth < 1280;          // below this only one side pane at a time
+function syncPaneButtons() {
+  const p = $("rx-pane"), sec = p.hidden ? null : p.dataset.sec, selOpen = !$("sel-pane").hidden;
+  for (const b of document.querySelectorAll(".rail-btn")) {
+    const on = b.dataset.pane === sec;
+    b.classList.toggle("active", on); b.setAttribute("aria-expanded", String(on));
+  }
+  $("btn-gain-sum").setAttribute("aria-expanded", String(sec === "gain"));
+  $("btn-gain-sum").classList.toggle("active", sec === "gain");
+  $("btn-selpane").setAttribute("aria-expanded", String(selOpen));
+  $("btn-selpane").classList.toggle("active", selOpen);
+}
+function openRxPane(name, opener) {
+  const pane = $("rx-pane");
+  pane.dataset.sec = name;
+  for (const s of pane.querySelectorAll(".rx-sec")) s.hidden = s.dataset.sec !== name;
+  $("rx-pane-t").textContent = PANE_T[name];
+  pane.hidden = false;
+  if (narrowLayout()) closeSelPane(false);
+  if (opener) paneOpener = opener;
+  syncPaneButtons(); scheduleDraw();
+}
+function closeRxPane(focusBack = true) {
+  if ($("rx-pane").hidden) return;
+  $("rx-pane").hidden = true;
+  syncPaneButtons(); scheduleDraw();
+  if (focusBack && paneOpener?.isConnected) paneOpener.focus();
+}
+function toggleRxPane(name, opener) {
+  if (!$("rx-pane").hidden && $("rx-pane").dataset.sec === name) closeRxPane(false); else openRxPane(name, opener);
+}
+for (const b of document.querySelectorAll(".rail-btn")) b.addEventListener("click", () => toggleRxPane(b.dataset.pane, b));
+$("btn-gain-sum").addEventListener("click", (e) => toggleRxPane("gain", e.currentTarget));
+$("rx-pane-close").onclick = () => closeRxPane();
+// Opens on a committed selection (click, Signals row, Inspect), never on hover.
+function openSelPane() {
+  if (!$("sel-pane").hidden) return;
+  $("sel-pane").hidden = false;
+  if (narrowLayout()) closeRxPane(false);
+  syncPaneButtons(); scheduleDraw();
+}
+function closeSelPane(focusBack = true) {
+  if ($("sel-pane").hidden) return;
+  $("sel-pane").hidden = true;
+  syncPaneButtons(); scheduleDraw();
+  if (focusBack) $("btn-selpane").focus();
+}
+$("btn-selpane").onclick = () => ($("sel-pane").hidden ? openSelPane() : closeSelPane(false));
+$("sel-pane-close").onclick = () => closeSelPane();
+// A pane whose section the new mode hides (e.g. Gain in a recording) closes.
+new MutationObserver(() => {
+  const p = $("rx-pane");
+  if (p.hidden) return;
+  const b = document.querySelector(`.rail-btn[data-pane="${p.dataset.sec}"]`);
+  if (!b || !b.offsetParent) closeRxPane(false);
+}).observe($("analysis"), { attributes: true, attributeFilter: ["class"] });
+{ const f = showView; showView = function (name) { if (name === "analysis") { $("rx-pane").hidden = true; $("sel-pane").hidden = true; syncPaneButtons(); } f(name); }; }
+// Plots redraw (once) after any change of their size: panes, dock, recording line, window.
+{
+  const ro = new ResizeObserver(() => scheduleDraw());
+  for (const el of document.querySelectorAll("#analysis .plot, #pane-timeline")) ro.observe(el);
+}
+// More readouts: the full list opens above the status bar (no plot resize).
+$("stats-more").onclick = () => {
+  const on = $("stats").classList.toggle("expanded");
+  $("stats-more").setAttribute("aria-expanded", String(on));
+  $("stats-more").textContent = on ? "Less" : "More";
+};
+// aria-expanded for disclosures that the existing code opens and closes by class
+function watchClass(el, fn) { new MutationObserver(fn).observe(el, { attributes: true, attributeFilter: ["class"] }); fn(); }
+watchClass($("dock"), () => {
+  const open = !$("dock").classList.contains("collapsed");
+  $("dock-hide").setAttribute("aria-expanded", String(open));
+  for (const b of document.querySelectorAll(".tabs button[data-tab]")) b.setAttribute("aria-expanded", String(open && b.classList.contains("active")));
+});
+watchClass($("help-pop"), () => $("btn-help").setAttribute("aria-expanded", String(!$("help-pop").classList.contains("hidden"))));
+watchClass($("rx-pop"), () => $("rx-status").setAttribute("aria-expanded", String(!$("rx-pop").classList.contains("hidden"))));
+$("rx-status").addEventListener("click", () => { if (!$("rx-pop").classList.contains("hidden")) placePop($("rx-pop"), $("rx-status"), true); });
+$("btn-help").addEventListener("click", () => { if (!$("help-pop").classList.contains("hidden")) placePop($("help-pop"), $("btn-help"), true); });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || !$("insp-modal").classList.contains("hidden")) return;
+  if (!$("ds-pop").classList.contains("hidden")) { toggleDsPop(false); return; }
+  if (!$("help-pop").classList.contains("hidden")) { $("help-pop").classList.add("hidden"); $("btn-help").focus(); return; }
+  if (!$("rx-pop").classList.contains("hidden")) { $("rx-pop").classList.add("hidden"); $("rx-status").focus(); return; }
+  if (e.target.closest?.("#sel-pane")) { closeSelPane(); return; }
+  if (!$("rx-pane").hidden) closeRxPane();
+});
+
+// ---------- inspection window: decision first, envelope preview, All plots ----------
+function setAllPlots(on) {
+  $("insp-views").classList.toggle("preview", !on);
+  $("insp-modal").classList.toggle("all-plots", on);
+  $("btn-all-plots").setAttribute("aria-expanded", String(on));
+  $("btn-all-plots").querySelector("span").textContent = on ? "Fewer plots" : "All plots (7)";
+  requestAnimationFrame(() => drawInspPlots());
+}
+$("btn-all-plots").onclick = () => setAllPlots($("insp-views").classList.contains("preview"));
+for (const b of document.querySelectorAll("#insp-views .expand")) b.addEventListener("click", () => { if ($("insp-views").classList.contains("preview")) setAllPlots(true); });
+let inspOpener = null;
+{
+  const fo = openInspModal, fc = closeInspModal;
+  openInspModal = function () {
+    const wasHidden = $("insp-modal").classList.contains("hidden");
+    if (wasHidden) { inspOpener = document.activeElement; setAllPlots(false); }
+    const st = S.status, fake = st?.active && /Simulated|synthetic/i.test(`${st.settings?.hardware || ""} ${st.name || ""}`);
+    $("insp-prov").textContent = fake ? (st.mode === "recording" ? "Synthetic recording: made-up signals" : "Simulated HackRF: made-up signals") : "";
+    $("insp-prov").classList.toggle("hidden", !fake);
+    fo();
+    if (wasHidden) $("insp-close").focus({ preventScroll: true });
+  };
+  closeInspModal = function () {
+    const was = !$("insp-modal").classList.contains("hidden");
+    fc();
+    if (!was) return;
+    const back = [inspOpener, $("btn-last-insp"), $("insp-go")].find((el) => el?.isConnected && el.offsetParent && !el.disabled && el.closest("#sel-pane, #dock, .sess-list"));
+    back?.focus({ preventScroll: true });
+  };
+}
+// A refusal for "out of spec" names what can change it (the LO refusal's basis already says).
+{
+  const f = showModulation;
+  showModulation = function (r) {
+    f(r);
+    const m = r.modulation;
+    if (m?.status === "refused" && /out of spec/.test(m.basis || ""))
+      $("insp-mod").insertAdjacentHTML("beforeend", `<div class="mod-why fix">What can help: ${r.mode === "live"
+        ? "a higher sample rate (Source panel), so the capture is at least 3× the signal's width, then inspect again."
+        : "a recording's sample rate is fixed; a new live capture at a higher sample rate (at least 3× the signal's width) can be classified."} On a HackRF (at most 20 MS/s) signals wider than about 6 MHz cannot meet this.</div>`);
+  };
+}
+
+// ================= Recordings: name after Stop, edit, move, delete =================
+// The folder says where and with which setup (chosen once per sitting); each file gets its own name
+// when it is finished. The file is complete on disk before the form opens: "Later" loses nothing.
+function askUser(title, html, buttons) {
+  const d = $("ask-dlg");
+  $("ask-title").textContent = title; $("ask-text").innerHTML = html;
+  $("ask-btns").innerHTML = '<button type="button" class="mini-btn" data-i="-1">Cancel</button><span class="spacer"></span>' +
+    buttons.map((b, i) => `<button type="button" class="${b.primary ? "primary" : b.danger ? "danger" : ""}" data-i="${i}">${esc(b.label)}</button>`).join("");
+  return new Promise((done) => {
+    d.onclose = () => { const i = parseInt(d.returnValue); done(i >= 0 ? buttons[i].value : null); };
+    d.returnValue = "-1";
+    for (const b of $("ask-btns").querySelectorAll("button")) b.onclick = () => d.close(b.dataset.i);
+    d.showModal();
+  });
+}
+
+const RD = { id: null, info: null, fresh: false, busy: false };
+const SIGNAL_TEXT = { Noise: "Noise only", AM: "AM (airband)", WBFM: "WBFM (FM radio)", NBFM: "NBFM (walkie-talkie)", OOK: "OOK (key fob, remote)", "2FSK": "2-FSK",
+  GFSK: "GFSK (Bluetooth LE)", GMSK: "GMSK (GSM)", OFDM: "OFDM (Wi-Fi, LTE, TV)", DSSS: "DSSS (old Wi-Fi 802.11b)", several: "Several different signals" };
+const CONDITION_TEXT = { "source on": "Signal on the air", "source off": "Same setup, source switched off", "empty band": "Empty band", "50 ohm load": "50 Ω load, no antenna" };
+const recSlug = (s) => ((s || "").toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).join("-").slice(0, 60).replace(/-+$/, "");
+
+function recAbout(r) {
+  const d = r.details;
+  const auto = (r.description || "").replace(/ \(session [^)]*\)$/, "");
+  if (!d) return auto;
+  return [d.signal && (SIGNAL_TEXT[d.signal] || d.signal), d.condition && d.condition !== "source on" && CONDITION_TEXT[d.condition], d.source,
+    d.distance_m != null && `${d.distance_m} m`, d.remarks].filter(Boolean).join(" · ") || auto;
+}
+function recQuality(r) {
+  const c = r.check;
+  if (!c) return '<span class="muted">not checked</span>';
+  const why = [...c.reasons, ...c.notes].join("\n");
+  return `<span class="q-chip ${c.verdict}" title="${esc(why)}">${c.verdict === "good" ? "good" : "repeat"}</span>`;
+}
+function showRecCheck(c, error) {
+  const el = $("rd-check");
+  el.className = "rd-check " + (c ? c.verdict : "");
+  el.innerHTML = error ? esc(error) : !c ? "Checking length, clipping, gain and lost samples…"
+    : `<b>${c.verdict === "good" ? "Good recording" : RD.fresh ? "Record this one again" : "Weak recording"}</b>` +
+      [...c.reasons, ...c.notes].map((t) => `<div>${esc(t)}</div>`).join("") +
+      (c.measured.level_dbfs != null ? `<div class="muted small">${c.measured.duration_s} s · level ${c.measured.level_dbfs} dBFS, loudest ${c.measured.level_loudest_dbfs} dBFS · clipped ${c.measured.clip_pct} %</div>` : "");
+}
+function showRecFile() {
+  const w = recSlug($("rd-name").value);
+  $("rd-file").textContent = RD.info ? RD.info.prefix + (w ? "_" + w : "") : "";
+}
+async function openRecDialog(id, fresh = false) {
+  let info, choices, folders;
+  try { [info, choices, folders] = await Promise.all([api(`/api/recordings/${id}`), api("/api/recordings/choices"), api("/api/datasession")]); }
+  catch (e) { alert(e.message); return; }
+  Object.assign(RD, { id, info, fresh, busy: false });
+  const d = info.details || {};
+  $("rd-title").textContent = fresh ? "Name this recording" : "Edit recording";
+  $("rd-later").textContent = fresh ? "Later" : "Cancel";
+  $("rd-signal").innerHTML = '<option value="">not sure</option>' + choices.signals.map((s) => `<option value="${esc(s)}">${esc(SIGNAL_TEXT[s] || s)}</option>`).join("");
+  $("rd-cond").innerHTML = choices.conditions.map((s) => `<option value="${esc(s)}">${esc(CONDITION_TEXT[s] || s)}</option>`).join("");
+  $("rd-folder").innerHTML = '<option value="">unsorted</option>' + folders.sessions.map((s) => `<option value="${esc(s.id)}">${esc(s.id)}</option>`).join("");
+  $("rd-folder").value = info.folder || "";
+  $("rd-name").value = d.name || info.given || "";
+  $("rd-signal").value = d.signal || "";
+  $("rd-cond").value = d.condition || ((info.antenna_id || "").startsWith("load-") ? "50 ohm load" : "source on");
+  $("rd-source").value = d.source || ""; $("rd-dist").value = d.distance_m ?? ""; $("rd-remarks").value = d.remarks || "";
+  $("rd-err").textContent = "";
+  $("rd-ant").innerHTML = '<option value="">not known</option>' + (S.antennas || []).map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("");
+  $("rd-ant").value = info.antenna_id || "";
+  recCondition(); showRecFile(); showRecCheck(info.check);
+  if (!$("rec-dlg").open) $("rec-dlg").showModal();
+  $("rd-name").focus();
+  if (!info.check) api(`/api/recordings/${id}/check`, { method: "POST" })
+    .then((c) => { if (RD.id === id) { RD.info.check = c; showRecCheck(c); } })
+    .catch((e) => { if (RD.id === id) showRecCheck(null, "Could not check the recording: " + e.message); });
+}
+function recCondition() {
+  const empty = ["empty band", "50 ohm load"].includes($("rd-cond").value);
+  if (empty) $("rd-signal").value = "Noise";
+  $("rd-signal").disabled = empty;
+}
+$("rd-cond").onchange = recCondition;
+$("rd-ant").onchange = () => {              // the load and "signal on the air" exclude each other
+  const load = $("rd-ant").value.startsWith("load-");
+  if (load !== ($("rd-cond").value === "50 ohm load")) {
+    $("rd-cond").value = load ? "50 ohm load" : "source on";
+    if (!load && $("rd-signal").value === "Noise") $("rd-signal").value = "";
+    recCondition();
+  }
+};
+$("rd-name").oninput = showRecFile;
+$("rd-later").onclick = () => $("rec-dlg").close();
+$("rd-form").onsubmit = async (e) => {
+  e.preventDefault();
+  if (RD.busy) return;
+  const f = $("rd-folder").value, dist = $("rd-dist").value;
+  const body = { details: { name: $("rd-name").value, signal: $("rd-signal").value || null, condition: $("rd-cond").value, source: $("rd-source").value,
+    distance_m: dist === "" ? null : parseFloat(dist), remarks: $("rd-remarks").value } };
+  if (f !== (RD.info.folder || "")) body.session = f;
+  if ($("rd-ant").value !== (RD.info.antenna_id || "")) body.antenna_id = $("rd-ant").value;
+  RD.busy = true; $("rd-save").disabled = true; $("rd-err").textContent = "";
+  try { await api(`/api/recordings/${RD.id}`, { method: "PATCH", body }); $("rec-dlg").close(); }
+  catch (err) { $("rd-err").textContent = err.message; }
+  finally { RD.busy = false; $("rd-save").disabled = false; }
+};
+$("rd-same").onclick = async () => {
+  const last = (await api("/api/recordings")).filter((r) => r.id !== RD.id && r.details).sort((a, b) => b.start_time.localeCompare(a.start_time))[0];
+  if (!last) { $("rd-err").textContent = "No described recording to copy from yet."; return; }
+  const d = last.details;
+  $("rd-signal").value = d.signal || ""; $("rd-cond").value = d.condition || "source on"; $("rd-source").value = d.source || "";
+  $("rd-dist").value = d.distance_m ?? ""; $("rd-remarks").value = d.remarks || ""; recCondition();
+};
+$("rd-delete").onclick = () => deleteRecording(RD.id);
+$("rec-dlg").addEventListener("close", () => { RD.id = null; if (!$("home").classList.contains("hidden")) loadHome(); else loadDataSession(); });
+
+async function deleteRecording(id) {
+  let i;
+  try { i = await api(`/api/recordings/${id}`); } catch (e) { alert(e.message); return; }
+  const warn = [i.labels ? `It has ${i.labels} label${i.labels > 1 ? "s" : ""} used for training and testing.` : "",
+    i.twin_of.length ? `It is the source-off proof of ${i.twin_of.length} other recording${i.twin_of.length > 1 ? "s" : ""}.` : "",
+    i.observations.length ? `It holds the raw samples of ${i.observations.length} saved observation${i.observations.length > 1 ? "s" : ""}: ${i.observations.map((o) => "#" + o).join(", ")}.` : ""].filter(Boolean);
+  const ok = await askUser("Delete this recording?", `<p><code>${esc(i.file)}</code><br><span class="muted">${i.mbytes} MB, ${i.duration_s.toFixed(1)} s. It goes to the Recycle Bin.</span></p>` +
+    warn.map((w) => `<p class="warn">${esc(w)}</p>`).join(""), [{ value: true, label: "Delete", danger: true }]);
+  if (!ok) return;
+  try { await api(`/api/recordings/${id}`, { method: "DELETE" }); }
+  catch (e) { alert(e.message); return; }
+  if ($("rec-dlg").open) $("rec-dlg").close(); else loadHome();
+}
+
+// Before recording into a folder of another day (or none): it is easy to forget yesterday's folder.
+const folderOk = new Set();
+async function folderStillRight() {
+  await loadDataSession();
+  const c = DS.current, key = c ? c.id : "";
+  if ((c && c.id.startsWith(DS.today)) || folderOk.has(key)) return true;
+  const a = await askUser(c ? "This folder is from another day" : "No data folder chosen",
+    c ? `<p>New recordings would go into <b>${esc(c.id)}</b>, but today is ${esc(DS.today)}.</p>` : "<p>The recording would go into <b>unsorted</b>.</p>",
+    [{ value: "new", label: "Choose today's folder", primary: true }, { value: "ok", label: "Record there anyway" }]);
+  if (a === "ok") { folderOk.add(key); return true; }
+  if (a === "new") toggleDsPop(true);
+  return false;
+}
+
+// However a recording ends (Stop, the timer, a new sample rate, leaving Live), ask for its name once.
+{
+  const f = setStatus; let was = false;
+  setStatus = function (st) {
+    f(st);
+    if (st.recording) was = true;
+    else if (was) { was = false; if (st.last_saved) openRecDialog(st.last_saved.id, true); }
+  };
+}
+
+// ================= Listening: one signal as sound (tayf.dsp.audio, /ws/audio) =================
+const L = { ctx: null, node: null, gain: null, an: null, ws: null, on: false, f: null, at: null, choice: "auto", lock: false, stats: {} };
+const LISTENABLE = { WBFM: "WBFM", NBFM: "NBFM", AM: "AM" };
+// The sound mode for an inspection's answer; null when the signal carries no analogue sound
+function listenModeOf(r) {
+  const m = r?.modulation || {}, d = `${m.decision || ""} ${(m.families || []).join(" ")}`;
+  if (["identified", "verified"].includes(m.status)) return Object.keys(LISTENABLE).find((k) => new RegExp(`\\b${k}\\b`).test(d)) || null;
+  return m.mod_family === "FM" || m.mod_family === "AM" || ["unknown", "family"].includes(m.status) ? "auto" : null;
+}
+async function listenAudio() {            // must start from a click: browsers block sound otherwise
+  if (!L.ctx) {
+    L.ctx = new AudioContext({ sampleRate: 48000, latencyHint: "playback" });
+    await L.ctx.audioWorklet.addModule("/static/audio-player.js");
+    L.node = new AudioWorkletNode(L.ctx, "tayf-player", { numberOfInputs: 0, outputChannelCount: [1], processorOptions: { fsIn: 48000 } });
+    L.node.port.onmessage = (e) => { L.stats = e.data; };
+    L.an = new AnalyserNode(L.ctx, { fftSize: 2048, smoothingTimeConstant: 0.6, minDecibels: -95, maxDecibels: -25 });
+    L.gain = new GainNode(L.ctx, { gain: listenVolume() });
+    L.node.connect(L.an).connect(L.gain).connect(L.ctx.destination);
+  }
+  await L.ctx.resume();
+  if (!L.ws || L.ws.readyState > 1) {
+    const ws = L.ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/audio`);
+    ws.binaryType = "arraybuffer";
+    ws.onmessage = (ev) => {
+      if (typeof ev.data !== "string") L.node.port.postMessage(ev.data, [ev.data]);
+      else if (ev.data.includes("flush")) L.node.port.postMessage("flush");
+    };
+    ws.onclose = () => { if (L.on && L.ws === ws) setTimeout(() => L.on && listenAudio(), 1000); };
+  }
+}
+const listenVolume = () => (parseInt($("lb-vol").value) / 100) ** 2 * 1.5;       // squared: even steps to the ear
+// choice: "auto", or the type picked by hand (which then stays for every signal)
+async function startListen(f_hz, choice, bw_hz) {
+  $("listen-bar").classList.remove("hidden");
+  listenNote("Starting…", false, 0);
+  L.choice = choice || L.choice;
+  await sendListen(f_hz, bw_hz, false, listenAudio());
+}
+// Another signal, without stopping. follow: the tuning moved, the radio may still be on its way there.
+const moveListen = (f_hz, bw_hz, follow = false) => sendListen(f_hz, bw_hz, follow);
+async function sendListen(f_hz, bw_hz, follow, audio) {
+  const n = L.sent = (L.sent || 0) + 1;
+  f_hz = fmGrid(f_hz);
+  L.f = L.at = f_hz; L.moved = Date.now(); scheduleDraw();
+  try {
+    const res = await fetch("/api/session/listen", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ f_hz, mode: L.choice === "auto" ? autoMode(f_hz, bw_hz) : L.choice, bw_hz, squelch: $("lb-sq").checked, follow }) });
+    const r = await res.json();
+    if (!res.ok) throw new Error(typeof r.detail === "string" ? r.detail : "This cannot be listened to");
+    if (n !== L.sent) return;                            // moved on in the meantime
+    Object.assign(L, { on: true, id: r.id, at: r.f_hz, since: Date.now() });
+    showListen(r);
+    await audio;
+  } catch (e) {
+    if (n !== L.sent) return;
+    if (L.on) { L.f = L.at = L.last?.f_hz ?? L.f; listenNote(e.message, true, 4000); }        // what was playing goes on
+    else drawListenBar({ active: false, ended: e.message, f_hz });
+  }
+}
+const fmGrid = (hz) => (hz >= 87.5e6 && hz <= 108e6 && ["auto", "WBFM"].includes(L.choice) ? Math.round(hz / 1e5) * 1e5 : hz);
+// Auto: what the last inspection of this signal said; else the backend's guess from frequency and width
+function autoMode(f_hz, bw_hz) {
+  const r = S.inspection;
+  const m = r?.signal_found && Math.abs(r.f_center_hz - f_hz) < 0.25 * Math.max(bw_hz || 0, r.obw_hz || 0) ? listenModeOf(r) : null;
+  return m === "auto" ? null : m;
+}
+function followTo(hz) {
+  if (!L.on || L.lock) return;
+  const box = boxAt(hz);                                 // on a signal: its middle, so scrolling lands on stations
+  hz = fmGrid(box && box.bw < 3e5 ? box.hz : hz);
+  if (Math.abs(hz - L.f) < 1) return;
+  L.f = L.at = hz;
+  clearTimeout(L.timer);
+  L.timer = setTimeout(() => { L.lastFollow = Date.now(); moveListen(L.f, null, true); }, Math.max(20, 150 - (Date.now() - (L.lastFollow || 0))));
+}
+
+// --- the marker on the spectrum: what is being heard. Drag it, or click a signal, and the sound goes there.
+function drawListenMarker(ctx, b, xOf, css) {
+  if (!L.on || !L.at) return;
+  const x = xOf(L.at), w = Math.max(2 * b.r, xOf(L.at + (L.last?.width_hz || 2e4) / 2) - x), col = css.getPropertyValue("--accent");
+  if (x < b.x || x > b.x + b.w) {                         // not on screen: an arrow at the side it is on
+    ctx.fillStyle = col; ctx.textAlign = x < b.x ? "left" : "right";
+    ctx.fillText(x < b.x ? "◀ listening" : "listening ▶", x < b.x ? b.x + 4 * b.r : b.x + b.w - 4 * b.r, b.y + b.h - 8 * b.r);
+    return;
+  }
+  ctx.fillStyle = "rgba(39,230,224,0.16)"; ctx.fillRect(x - w, b.y, 2 * w, b.h);
+  ctx.strokeStyle = ctx.fillStyle = col; ctx.lineWidth = 2 * b.r;
+  ctx.beginPath(); ctx.moveTo(x, b.y); ctx.lineTo(x, b.y + b.h); ctx.stroke();
+  ctx.fillRect(x - 13 * b.r, b.y, 26 * b.r, 16 * b.r);
+  ctx.fillStyle = css.getPropertyValue("--ink"); ctx.textAlign = "center"; ctx.fillText("♪", x, b.y + 12 * b.r);
+}
+function onListenMarker(cv, e) {
+  if (!L.on || !L.at || !S.frame || cv.id !== "cv-spectrum" || S.status?.mode === "scan") return false;
+  const b = plotBox(cv), [vLo, vHi] = viewSpan(), box = cv.getBoundingClientRect();
+  const dx = Math.abs((e.clientX - box.left) * b.r - (b.x + b.w * (L.at - vLo) / (vHi - vLo))), y = (e.clientY - box.top) * b.r - b.y;
+  return dx < 4 * b.r || (dx < 14 * b.r && y < 18 * b.r);
+}
+function dragListenMarker(e) {
+  const [vLo, vHi] = viewSpan(), hz = Math.min(vHi, Math.max(vLo, hzAtMouse(S.markDrag.cv, e))), box = boxAt(hz);
+  const to = fmGrid(box && box.bw < 3e5 ? box.hz : hz);
+  if (Math.abs(to - L.f) < 1) return;
+  L.f = L.at = to; scheduleDraw();
+  clearTimeout(L.timer);
+  L.timer = setTimeout(() => { L.lastFollow = Date.now(); moveListen(L.f, box?.bw); }, Math.max(20, 150 - (Date.now() - (L.lastFollow || 0))));
+}
+// ◀ ▶: the next detected signal or known station; live, past the edge of what is received, the radio moves on
+async function seekListen(dir, tries = 0, from = L.f) {
+  if (!L.on || !S.frame) return;
+  const [lo, hi] = spanOf(S.frame), m = 0.02 * (hi - lo), fm = from >= 87.5e6 && from <= 108e6;
+  const all = (S.det?.boxes || []).filter((d) => d.confirmed && !d.spur && (!fm || d.f_hi_hz - d.f_lo_hz > 3e4))
+    .map((d) => ({ f: fmGrid((d.f_lo_hz + d.f_hi_hz) / 2), bw: d.f_hi_hz - d.f_lo_hz }))
+    .concat((S.stations || []).map((s) => ({ f: s.f_hz, bw: 2e5 })))
+    .filter((c) => c.f > lo + m && c.f < hi - m && (c.f - from) * dir > (fm ? 5e4 : Math.max(2e3, c.bw / 2)))
+    .sort((a, b) => (a.f - b.f) * dir);
+  if (all.length) {
+    const t = all[0];
+    if (S.zoom) { const [a, z] = viewSpan(); if (t.f < a || t.f > z) S.zoom.c = t.f; }
+    setInspTarget(t.f, t.bw, false);
+    return moveListen(t.f, t.bw);
+  }
+  if (S.status?.mode !== "live" || tries > 3) return listenNote("No further signal found", true, 2500);
+  listenNote("Looking further…", false, 1500);
+  const start = dir > 0 ? hi - m : lo + m;
+  setPending(currentTuned() + dir * 0.8 * (hi - lo)); sendPending(true);
+  await new Promise((r) => setTimeout(r, 1100));
+  if (L.on) seekListen(dir, tries + 1, start);
+}
+// Names of the stations heard so far, over the spectrum
+async function loadStations(rev) {
+  if (rev == null || rev === S.stationsRev) return;
+  S.stationsRev = rev;
+  try { S.stations = await api("/api/stations"); scheduleDraw(); } catch { S.stationsRev = null; }
+}
+function drawStations(ctx, b, xOf, fLo, fHi, css) {
+  ctx.fillStyle = css.getPropertyValue("--info"); ctx.textAlign = "center";
+  let free = -1e9;
+  for (const s of S.stations || []) {
+    if (s.f_hz < fLo || s.f_hz > fHi) continue;
+    const x = xOf(s.f_hz), t = s.title.length > 18 ? s.title.slice(0, 17) + "…" : s.title, half = ctx.measureText(t).width / 2;
+    if (x - half < free) continue;                       // no room: zoom in to see it
+    ctx.fillText(t, x, b.y + b.h - 6 * b.r); free = x + half + 6 * b.r;
+  }
+}
+function listenNote(text, warn, ms) {
+  $("lb-state").className = "lb-state" + (warn ? " warn" : ""); $("lb-state").textContent = text;
+  L.holdUntil = Date.now() + ms;
+}
+function endListen() {                                    // sound off in this window
+  L.on = false;
+  if (L.ws) { const ws = L.ws; L.ws = null; ws.close(); }
+  if (L.node) L.node.port.postMessage("flush");
+  if (L.ctx) L.ctx.suspend();
+}
+function stopListen() {
+  const was = L.on;
+  endListen();
+  $("listen-bar").classList.add("hidden");
+  listenButton(false);
+  if (was) fetch("/api/session/listen", { method: "DELETE" });
+}
+function listenButton(on) {
+  $("btn-listen").classList.toggle("active", on);
+  $("btn-listen").textContent = on ? "■ Stop listening" : "▶ Listen";
+}
+// The backend's state, twice a second. Only the window that started the sound shows it.
+function showListen(l) {
+  if (!L.on || Date.now() - L.since < 700 && l?.id !== L.id) return;      // a status sent before the start
+  if (!l || l.id !== L.id || l.ended === "Stopped") { endListen(); $("listen-bar").classList.add("hidden"); listenButton(false); return; }
+  if (!l.active) endListen();
+  drawListenBar(l);
+}
+function drawListenBar(l) {
+  $("listen-bar").classList.remove("hidden");
+  L.last = l;
+  if (l.f_hz && !S.markDrag && Date.now() - (L.moved || 0) > 500) L.at = l.f_hz;
+  listenButton(!!l.active);
+  $("lb-stop").classList.toggle("hidden", !l.active); $("lb-close").classList.toggle("hidden", !!l.active);
+  for (const id of ["lb-prev", "lb-next", "lb-lock", "lb-mode"]) $(id).classList.toggle("hidden", !l.active);
+  if (l.f_hz) $("lb-freq").textContent = fmtHz(l.f_hz, l.mode === "WBFM" ? 1 : 4);
+  if (l.mode && document.activeElement !== $("lb-mode")) {
+    $("lb-mode").options[0].textContent = L.choice === "auto" ? `Auto: ${{ WBFM: "FM broadcast", NBFM: "narrow FM", AM: "AM" }[l.mode]}` : "Auto";
+    $("lb-mode").value = L.choice;
+  }
+  drawListenBody(l);
+  if (Date.now() < (L.holdUntil || 0)) return;
+  const st = $("lb-state");
+  let text, warn = false;
+  if (!l.active) { text = l.ended; warn = l.ended !== "End of the recording"; }
+  else if (l.paused) text = "Paused";
+  else if (l.squelch && !l.open) text = l.mode === "WBFM" ? "No station here" : "Waiting for a transmission", warn = l.mode === "WBFM";
+  else { text = { good: "Signal good", fair: "Signal fair", weak: "Signal weak" }[l.quality] || ""; warn = l.quality === "weak"; }
+  const lost = L.stats.dropouts || 0;
+  if (l.active && l.skipped_s > 0.05) { text += ` · PC too slow: ${l.skipped_s.toFixed(1)} s skipped`; warn = true; }
+  if (l.active && l.center_in_channel) text += " · receiver centre line in this channel";
+  if (l.active && lost > 2) text += ` · ${lost} short gaps`;
+  st.textContent = text; st.className = "lb-state" + (warn ? " warn" : "");
+}
+// The details: what fits the signal. Written only when it changed, so text can be selected and copied.
+function setHtml(id, html) { const e = $(id); if (e._html !== html) { e._html = html; e.innerHTML = html; } }
+const row = (k, v) => (v == null || v === "" ? "" : `<tr><th scope="row">${k}</th><td>${v}</td></tr>`);
+function drawListenBody(l) {
+  const snr = l.snr_db == null || l.active && !l.open ? "" : `${Math.max(0, Math.round(l.snr_db))} dB over the noise`;
+  $("lb-spec-ax").lastElementChild.textContent = l.mode === "WBFM" ? "15 kHz" : "4 kHz";
+  if (l.mode === "WBFM") {
+    const s = l.station, old = (S.stations || []).find((x) => Math.abs(x.f_hz - l.f_hz) < 5e4);
+    const has = s && (s.title || s.text), wait = Date.now() - (L.moved || 0) < 15000;
+    $("lb-title").textContent = has ? s.title : old ? old.title : "";
+    const phones = (has && s.phones.length ? s.phones : old?.phones || []).map((p) => `<span>${esc(p)}</span>`).join("");
+    if (has) {
+      setHtml("lb-main", `<h4>Station</h4><div class="lb-station">${esc(s.title || s.name)}</div>` +
+        (s.name_scrolls || s.name !== s.title ? `<div class="lb-now" title="What the station's name field shows now">${esc(s.name)}</div>` : "") +
+        `<div class="lb-text">${esc(s.text || s.partial)}</div>` + (phones ? `<div class="lb-phones">${phones}</div>` : ""));
+    } else {
+      const why = !l.active ? "" : !l.open && l.squelch ? "No station on this frequency." : wait ? "Looking for the station's name…" : s?.pi ? "The station's data is coming in, but too many errors to read a name yet."
+        : "No name received: the station sends none, or it is too weak for it.";
+      setHtml("lb-main", `<h4>Station</h4>` + (old ? `<div class="lb-station">${esc(old.title)}</div><div class="lb-text">${esc(old.text)}</div>${phones ? `<div class="lb-phones">${phones}</div>` : ""}<div class="muted">From ${esc(old.last_heard.slice(0, 16).replace("T", " "))}. ${why}</div>` : `<div class="muted">${why}</div>`));
+    }
+    const log = (s?.log || []).slice(-8).reverse().map((e) => `<li>${esc(e.text)} <span class="muted">${e.n > 1 ? `× ${e.n}` : ""}</span></li>`).join("");
+    setHtml("lb-side", `<h4>Received data</h4><table>${row("Signal", snr)}${row("Correct data", s?.blocks_ok_pct == null ? "" : s.blocks_ok_pct + " %")}${row("Programme", esc(s?.programme))}` +
+      `${row("Station's clock", s?.clock)}${row("Station code", s?.pi)}</table>` + (log ? `<h4>Texts received</h4><ul class="lb-list">${log}</ul>` : ""));
+  } else {
+    $("lb-title").textContent = "";
+    const h = [...(l.heard || [])].reverse();
+    setHtml("lb-main", `<h4>Transmissions</h4>` + (h.length ? `<table><tr><th>Started</th><th>Length</th><th>Strongest</th></tr>${h.map((t) => `<tr><td class="num">${t.at}</td><td class="num">${t.seconds.toFixed(1)} s</td><td class="num">${Math.round(t.snr_db)} dB</td></tr>`).join("")}</table>` : `<div class="muted">Nobody has talked here yet.</div>`));
+    setHtml("lb-side", `<h4>Signal</h4><table>${row("Type", esc(l.label))}${row("Strength", snr)}${row("Channel width", l.width_hz ? `${l.width_hz / 1e3} kHz` : "")}</table>`);
+  }
+}
+function drawListen() {
+  if (L.on && L.an && !document.hidden) {
+    const cv = $("lb-spec"), c = cv.getContext("2d"), d = new Uint8Array(L.an.frequencyBinCount);
+    L.an.getByteFrequencyData(d);
+    c.clearRect(0, 0, cv.width, cv.height);
+    c.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--accent");
+    const bars = 82, top = L.last?.mode === "WBFM" ? 15000 : 4000, hz = L.ctx.sampleRate / L.an.fftSize;
+    for (let i = 0; i < bars; i++) {
+      let v = 0;
+      for (let k = Math.floor(i * top / bars / hz); k <= (i + 1) * top / bars / hz; k++) v = Math.max(v, d[k]);
+      const h = Math.max(1, v / 255 * cv.height);
+      c.fillRect(i * 4, cv.height - h, 3, h);
+    }
+  }
+}
+setInterval(drawListen, 60);
+$("btn-listen").onclick = () => {
+  const t = inspTarget();
+  if (L.on && (!t || Math.abs(fmGrid(t.f_hz) - L.f) < 1)) return stopListen();
+  if (!t) { $("sel-info").textContent = "Click a signal first, or type its frequency."; return; }
+  startListen(t.f_hz, L.choice, t.bw_hz);
+};
+$("insp-listen").onclick = () => { const r = S.inspection; startListen(r.f_center_hz, L.choice, r.obw_hz); };
+$("lb-stop").onclick = $("lb-close").onclick = stopListen;
+$("lb-mode").onchange = () => { L.choice = $("lb-mode").value; $("lb-mode").blur(); if (L.f) startListen(L.f, L.choice); };
+$("lb-sq").onchange = () => { if (L.on) startListen(L.f, L.choice); };
+$("lb-prev").onclick = () => seekListen(-1);
+$("lb-next").onclick = () => seekListen(1);
+$("lb-lock").onclick = () => { L.lock = !L.lock; $("lb-lock").setAttribute("aria-pressed", L.lock); };
+function foldListen(folded) {
+  $("lb-body").classList.toggle("hidden", folded);
+  $("lb-fold").setAttribute("aria-expanded", !folded); $("lb-fold").textContent = folded ? "Details ▴" : "Details ▾";
+  localStorage.setItem("tayf-panel-folded", folded ? "1" : "");
+}
+$("lb-fold").onclick = () => foldListen(!$("lb-body").classList.contains("hidden"));
+foldListen(localStorage.getItem("tayf-panel-folded") === "1");
+$("lb-vol").oninput = () => { if (L.gain) L.gain.gain.setTargetAtTime(listenVolume(), L.ctx.currentTime, 0.02); localStorage.setItem("tayf-volume", $("lb-vol").value); };
+$("lb-vol").value = localStorage.getItem("tayf-volume") || "70";
+// The panel gets its own space under the analysis screen instead of covering it
+new ResizeObserver(() => { $("analysis").style.paddingBottom = $("listen-bar").offsetHeight ? $("listen-bar").offsetHeight + "px" : ""; window.dispatchEvent(new Event("resize")); }).observe($("listen-bar"));

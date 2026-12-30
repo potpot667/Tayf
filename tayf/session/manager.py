@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -18,7 +18,7 @@ from ..core.models import IQBlock, SpectrumFrame, SweepFrame, utc_now
 from ..paths import DATA_DIR
 from ..store.layout import Layout, parse_session
 from ..core.models import ReceiverSettings
-from ..core.sigmf_io import SigMFRecording, to_complex, write_recording
+from ..core.sigmf_io import SigMFRecording, add_ids, to_complex, write_recording
 from ..dsp.dc import remove_dc
 from ..core.quality import measure_quality
 from ..dsp.evidence import activity_slots
@@ -29,6 +29,7 @@ from ..dsp.engine import CLIP_DETECT_PCT, DetectionEngine, block_len, detect_rec
 from ..dsp.inspect import inspect as inspect_signal, time_views
 from ..dsp.trigger import BurstTrigger, TriggerConfig
 from ..dsp.health import measure_health
+from ..dsp.audio import guess_mode, station_frequency
 from ..dsp.spectrum import overview_rows, spectrum_frame
 from ..receiver.agc import AGC
 from ..receiver.check import fit_for, run_check
@@ -37,8 +38,11 @@ from ..sources.live import LiveSource
 from ..sources.radio import LNA_STEPS, SAMPLE_RATES, VGA_STEPS, Gains, HackRFRadio, SimRadio, snap_gain
 from ..sources.recording import RecordingSource
 from ..sources.sweep import HackRFSweep, SimSweep, SweepSource, check_range
+from ..store import source as raw_source
 from ..store.db import Store
 from ..store.history import origin_of
+from ..store.stations import Stations
+from .listen import Listener, in_range
 
 CLIP_MEMORY_S = 3.0                 # receiver status remembers clipping this long
 MAX_SAMPLES_PER_FRAME = 262_144     # caps the DISPLAY's CPU per frame at high sample rates (detection has its own accounting)
@@ -70,6 +74,7 @@ class SessionManager:
     def __init__(self, store: Store, data_dir: str | Path = DATA_DIR):
         self.store = store
         self.layout = Layout(data_dir)            # where recordings and captures go (store/layout.py)
+        self.stations = Stations(self.layout.root / "stations.json")       # FM names heard while listening
         self.last_saved: dict | None = None     # the most recent recording made from live
         self.checking = False                   # a Receiver Check is changing the gains
         self.agc: AGC | None = None             # automatic gain control (live), None = off
@@ -114,6 +119,8 @@ class SessionManager:
         with self._lock:
             self.close()
             source = RecordingSource(row["meta_path"])
+            if source.recording.recording_id is None:        # its header could not be written: the database keeps the ID
+                add_ids(source.recording.meta, row["uid"])
             sid = self.store.start_session("recording", source.settings, recording_id)
             self.active = ActiveSession(sid, "recording", source, recording_id)
             self._changed()
@@ -165,6 +172,8 @@ class SessionManager:
 
     def close(self) -> None:
         self.disarm()
+        self.listen_stop("The session was closed")
+        self.listener = None
         if self.offline:
             self.offline["cancel"].set()
         with self._lock:
@@ -179,6 +188,65 @@ class SessionManager:
                 self.health = {}
                 self.agc = None
                 self._changed()
+
+    # --- listening ----------------------------------------------------------
+    listener: Listener | None = None            # the last one, also after it ended (its reason is shown)
+
+    def listen_start(self, f_hz: float, mode: str | None = None, bw_hz: float | None = None, squelch: bool = True, follow: bool = False) -> dict:
+        """Sound of one signal, continuously, until stopped. Live: from now on. Recording: from the play
+        position, at normal speed, and playback starts with it. When something of the same kind is being
+        heard already, it moves there without stopping.
+        follow: the sound follows the tuning; a frequency outside the range for a moment is no error then."""
+        with self._lock:
+            a = self._require()
+            if a.mode == "scan":
+                raise RuntimeError("A scan has no I/Q to listen to: use \"Open live here\" on the signal first")
+            mode = mode or guess_mode(f_hz, bw_hz)
+            rec = a.mode == "recording"
+            f_hz, now = station_frequency(f_hz, mode), self.listener
+            if now and now.ended is None and now.mode == mode and now.squelch == squelch and not (rec and not a.playback.playing):
+                s = a.source.settings
+                if not follow and not in_range(f_hz, mode, s.sample_rate_hz, s.center_freq_hz):
+                    raise RuntimeError(f"{f_hz / 1e6:.3f} MHz is outside the received range: tune closer to it")
+                if abs(f_hz - now.f_hz) >= 1:
+                    self._note_station(now.status())
+                    now.move(f_hz)
+                    self._changed()
+                return now.status()
+            if rec and a.source.position >= a.source.recording.n_samples:
+                a.source.seek(0)
+            new = Listener(a.source, rec, f_hz, mode, squelch, a.playback, self._changed)
+            job = self.offline
+            if rec and job and job["state"] == "running":
+                new.ready = lambda: job.get("waiting") or job["state"] != "running"
+            new.start()                             # raises when it cannot work; the old one then goes on
+            old, self.listener = self.listener, new
+            if old:
+                old.on_end = None
+                old.stop()
+            if rec:
+                a.playback.speed, a.playback.playing = 1.0, True
+            self._changed()
+            return new.status()
+
+    def _listen_status(self) -> dict | None:
+        if not self.listener:
+            return None
+        st = self.listener.status()
+        self._note_station(st)
+        return st
+
+    def _note_station(self, st: dict) -> None:
+        """Remember what a station says about itself (real signals only)."""
+        a, now = self.active, self.listener
+        if a and now and st.get("station") and origin_of(a.source.settings.hardware) == "real":
+            when = now.time_at(now.audible) if a.mode == "recording" else utc_now()
+            self.stations.note(st["f_hz"], st["station"], when.astimezone().isoformat(timespec="seconds"))
+
+    def listen_stop(self, reason: str = "Stopped") -> None:
+        self.stations.flush()
+        if self.listener:
+            self.listener.stop(reason)
 
     def _changed(self) -> None:
         self.rev += 1
@@ -297,9 +365,16 @@ class SessionManager:
             profile = self._load_profile()
             cfg, nfft, rec = replace(self.engine.cfg), self.engine.nfft, a.source.recording
 
+        def progress(p):
+            job.update(progress=p)
+            while self.listener and self.listener.ended is None and not job["cancel"].is_set():
+                job["waiting"] = True                    # sound needs the PC in real time: the search waits
+                time.sleep(0.05)
+            job["waiting"] = False
+
         def run():
             try:
-                r = detect_recording(rec, cfg, nfft, profile, lambda p: job.update(progress=p), job["cancel"].is_set)
+                r = detect_recording(rec, cfg, nfft, profile, progress, job["cancel"].is_set)
                 job.update(result=r, state=r["state"])
             except Exception as e:                       # reported, never mistaken for "no signals"
                 job.update(state="error", error=str(e))
@@ -358,16 +433,20 @@ class SessionManager:
                 raise ValueError("Give a track or a frequency")
             bw_hz = max(bw_hz or 10e3, 1e3)
             src, mode, settings = a.source, a.mode, a.source.settings
+            if mode == "recording":                  # inside one segment: a retune or gain change must not be measured across
+                rec, fs = src.recording, settings.sample_rate_hz
+                seg = rec.settled_segment_at(min(src.position, rec.n_samples - 1))
+                n = min(int(seconds * fs), seg["end"] - seg["start"])
+                start = max(seg["start"], min(src.position, seg["end"] - n))
+                settings = rec.settings_at(start)
+                block = rec.read(start, n)
             bw_hz = self._check_in_span(f_hz, bw_hz, settings.center_freq_hz, settings.sample_rate_hz)
-            if mode == "recording":
-                fs = settings.sample_rate_hz
-                t0 = max(0.0, min(src.position_s, src.duration_s - seconds))
-                block = src.read_at(t0, int(seconds * fs))
         if mode == "live":
             try:
                 block = src.capture(seconds)
             except RuntimeError as e:                # the samples never came: no statement about the signal
                 raise ProcessingError("capture", e) from e
+            settings = block.settings                # a retune or gain change meanwhile restarted the capture
         return self._measure(a, block, f_hz, bw_hz, settings, track_id, track, save)
 
     @staticmethod
@@ -406,6 +485,9 @@ class SessionManager:
                   "series_key": key, **(extra or {})})
         r.update({"observation_id": None, "saved": False, "history": None, "iq_path": None})
         mod = self._classify(a, x, block, ins, bw_hz)
+        if {"NBFM", "WBFM", "carrier"} & set(mod.get("verified") or []):      # proven FM or a bare carrier: "AM-like" is settled
+            r["hints"] = [h for h in r["hints"] if h["value"] != "AM-like"]
+            r["notes"] = [n for n in r["notes"] if not n.startswith("AM-like")]
         r["acquisition"] = quality
         r["preprocessing"] = {"dc": "mean of the capture removed",
                               "inspector": {**INSPECTOR_V1.as_dict(), "rate_hz": ins.fs_channel_hz},
@@ -420,6 +502,22 @@ class SessionManager:
             m = {k: v for k, v in r.items() if k not in ("views", "track", "settings", "series_key", "history")}
             r["history"] = self.store.preview_history(entry["origin"], m, r["settings"])
             entry["iq"] = self._write_iq(self.tmp_dir / f"insp_{a.id}_{key}", ins, block.start_time, a.mode)
+            # the untouched samples too: the channel's edges are faded by its filter, so measuring it again with
+            # another width reads the noise too low. From a recording they exist already: note where.
+            if a.mode == "live" and block.raw_adc:
+                entry["raw"] = self._write_raw(self.tmp_dir / f"insp_{a.id}_{key}_raw", block, settings)
+                entry["source"] = raw_source.describe(SigMFRecording.open(entry["raw"]), 0, len(block), "live capture")
+                if block.in_recording:               # a recording was running: the same samples, with all around them
+                    entry["source"]["in_recording"] = block.in_recording
+            elif a.mode == "recording":
+                rec = a.source.recording
+                entry["parent"] = {"file": rec.name, "sample_start": int(block.start_index), "sample_count": len(block)}
+                if rec.filtered:                     # a saved capture is not raw: go back to what it was cut from
+                    entry["parent"].update(filtered=True, recording_id=rec.recording_id)
+                    entry["source"], entry["source_note"] = raw_source.behind_capture(self.store, self.layout, rec, block.start_index, len(block))
+                else:
+                    entry["source"] = raw_source.describe(rec, block.start_index, block.start_index + len(block), "recording")
+            r["source"] = entry.get("source")
         with self._lock:
             self._insp[key] = entry
             for old in [k for k, e in self._insp.items() if not e["r"].get("saved")][:-30]:
@@ -462,6 +560,16 @@ class SessionManager:
                                     active=activity_slots(ins.series["env"], ins.series["on_db"], ins.series["fs"], ins.bursts.continuous))
         except Exception as e:                       # a classifier failure must not lose the measurement
             return {**bare("Unknown", f"classifier error: {e}", "error", "classifier_error"), "error_type": type(e).__name__}
+
+    @staticmethod
+    def _write_raw(base, block: IQBlock, settings) -> Path:
+        s = replace(settings, center_freq_hz=block.center_freq_hz, sample_rate_hz=block.sample_rate_hz)
+        p = write_recording(base, block.samples, s, "ci8", block.start_time, "Raw samples of a live capture")
+        if block.gaps_known:
+            m = json.loads(p.read_text())
+            m["global"]["tayf:discontinuities"] = list(block.gaps)
+            p.write_text(json.dumps(m, indent=2))
+        return p
 
     @staticmethod
     def _write_iq(base, ins, start_time, mode: str):
@@ -520,16 +628,41 @@ class SessionManager:
             src.with_suffix(ext).replace(dst.with_name(dst.name + ext))
         meta = dst.with_name(dst.name + ".sigmf-meta")
         self.layout.describe_capture(meta, r, e.get("origin"), oid, sid)
+        self._link_source(e, meta, oid, sid)
+        self.store.set_observation_source(oid, e.get("source"), e.get("source_note") or (None if e.get("source") else "The capture was not made of raw samples"))
         self.store.set_observation_iq(oid, str(meta.resolve()))
         r.update({"observation_id": oid, "saved": True, "iq_path": str(meta), "history": {**hist, "saved": True}})
         e["iq"] = meta
         return {"observation_id": oid, "iq_path": str(meta), "history": r["history"], "saved": True}
 
+    def _link_source(self, e: dict, meta: Path, oid: int, sid: str | None) -> None:
+        """Keep the raw samples of a live capture beside it (captures/raw/), or name the recording it came from."""
+        m = json.loads(meta.read_text())
+        if e.get("raw"):
+            dst = meta.parent / "raw" / (meta.name.removesuffix(".sigmf-meta") + "_raw.sigmf-meta")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            for ext in (".sigmf-data", ".sigmf-meta"):
+                Path(e["raw"]).with_suffix(ext).replace(dst.with_suffix(ext))
+            raw = json.loads(dst.read_text())
+            raw["global"].update({**self.layout.session_tags(sid, "raw capture"), "tayf:observation_id": oid,
+                                  "tayf:antenna_id": m["global"].get("tayf:antenna_id"),
+                                  "core:description": f"Raw samples of capture #{oid} (full span, unfiltered)"})
+            dst.write_text(json.dumps(raw, indent=2))
+            self.store.add_recording(SigMFRecording.open(dst))
+            e["raw"] = None
+            m["global"]["tayf:raw"] = f"raw/{dst.name}"
+        elif e.get("parent"):
+            m["global"]["tayf:parent"] = e["parent"]
+        if e.get("source"):
+            m["global"]["tayf:source"] = e["source"]
+        meta.write_text(json.dumps(m, indent=2))
+
     def _forget(self, key: str) -> None:
         e = self._insp.pop(key, None)
-        if e and e["iq"] is not None and not e["r"].get("saved"):
-            for ext in (".sigmf-data", ".sigmf-meta"):
-                Path(e["iq"]).with_suffix(ext).unlink(missing_ok=True)
+        if e and not e["r"].get("saved"):
+            for f in (e["iq"], e.get("raw")):
+                for ext in (".sigmf-data", ".sigmf-meta") if f is not None else ():
+                    Path(f).with_suffix(ext).unlink(missing_ok=True)
 
     def _drop_unsaved(self) -> None:
         for k in list(self._insp):
@@ -569,6 +702,9 @@ class SessionManager:
             if self.arm_job and self.arm_job["status"]["state"] in ("learning", "armed", "capturing", "measuring"):
                 raise RuntimeError("Already armed: cancel first")
             settings = a.source.settings
+            if a.mode == "recording":
+                rec = a.source.recording
+                settings = rec.settings_at(rec.settled_segment_at(min(a.source.position, rec.n_samples - 1))["start"])
             bw_hz = max(bw_hz, 1e3)
             bw_hz = self._check_in_span(f_hz, bw_hz, settings.center_freq_hz, settings.sample_rate_hz)
             fs = settings.sample_rate_hz
@@ -597,7 +733,7 @@ class SessionManager:
                                      "length_ms": round(1e3 * (t.end_index - t.start_index) / t.fs, 1),
                                      "ignored": t.ignored, "waited_s": round(job.get("waited_s", 0), 2),
                                      "at_s": job.get("at_s")}}
-                settings = a.source.settings
+                settings = block.settings if a.mode == "live" else a.source.recording.settings_at(block.start_index)
                 if not job["repeat"]:
                     job["status"] = {**t.status(), "state": "measuring"}
                     job["result"] = self._measure(a, block, job["f_hz"], job["bw_hz"], settings, extra=extra)
@@ -639,7 +775,7 @@ class SessionManager:
         chunks: list[tuple[int, np.ndarray]] = []                      # (stream index, raw int8)
         st = job.setdefault("live", {})                                 # resumes where the last capture stopped
         pos, valid = st.get("pos"), st.get("valid")
-        pos0, lo, t_start = st.get("pos0"), st.get("lo"), st.get("t_start")
+        settings = st.get("settings")
         while True:
             if job["cancel"].is_set():
                 job["status"] = {**trig.status(), "state": "cancelled"}
@@ -653,8 +789,7 @@ class SessionManager:
                     raise RuntimeError("The radio was retuned or its gain/rate changed while armed: arm again")
                 if pos is None:
                     valid = src._valid_from
-                    pos = pos0 = max(src._total, valid)
-                    lo, t_start = src.lo_hz, utc_now()
+                    pos, settings = max(src._total, valid), src.settings
                     continue
                 end = src._total
                 if end - pos > src._size:
@@ -676,21 +811,25 @@ class SessionManager:
                 while len(chunks) > 1 and chunks[1][0] <= pos - keep:
                     chunks.pop(0)
         job["waited_s"] = time.monotonic() - job["started"]
-        job["live"] = {"pos": pos, "valid": valid, "pos0": pos0, "lo": lo, "t_start": t_start}
+        job["live"] = {"pos": pos, "valid": valid, "settings": settings}
         first = chunks[0][0]
         raw = np.concatenate([c for _, c in chunks])
         a0 = max(trig.start_index, first)
         x = to_complex(raw[2 * (a0 - first): 2 * (trig.end_index - first)], "ci8")
-        start_time = t_start + timedelta(seconds=(a0 - pos0) / fs)
-        return IQBlock(x, fs, lo, start_time, a0, gaps=src.breaks_between(a0, a0 + len(x)), gaps_known=True, raw_adc=True)
+        with src._lock:
+            facts = src.facts(a0, a0 + len(x))
+        return IQBlock(x, fs, settings.center_freq_hz, start_index=a0, gaps_known=True, raw_adc=True, settings=settings, **facts)
 
     def _arm_recording(self, a: ActiveSession, job: dict) -> IQBlock | None:
         """Search the recording forward from the play position for the next burst."""
         src = a.source
         trig: BurstTrigger = job["trigger"]
         fs = src.settings.sample_rate_hz
-        start = job.get("rec_pos", int(src.position_s * fs))
-        total = int(src.duration_s * fs)
+        total = src.recording.n_samples
+        start = job.get("rec_pos", src.position)
+        if start < total:
+            seg = src.recording.settled_segment_at(start)
+            start = max(start, seg["start"])
         step = int(0.1 * fs)
         pos = start
         while pos < total:
@@ -699,8 +838,8 @@ class SessionManager:
                 return None
             n = min(step, total - pos)
             b = src.recording.read(pos, n)
-            if b.center_freq_hz != src.recording.read(start, 1).center_freq_hz:
-                raise RuntimeError("The recording was retuned before a burst came")
+            if src.recording.segment_at(pos + n - 1)["index"] != src.recording.segment_at(start)["index"]:
+                raise RuntimeError("The recording was retuned or its gain changed before a burst came")
             state = trig.feed(b.samples, pos)
             job["status"] = {**trig.status(), "searched_s": round((pos + n - start) / fs, 2)}
             pos += n
@@ -718,6 +857,7 @@ class SessionManager:
                 return None
         job["at_s"] = round(trig.trigger_index / fs, 4)
         job["rec_pos"] = trig.end_index
+        trig.start_index = max(trig.start_index, seg["start"])          # the time before the trigger: not from other settings
         return src.recording.read(trig.start_index, trig.end_index - trig.start_index)
 
     def arm_status(self) -> dict:
@@ -762,8 +902,10 @@ class SessionManager:
                     "coverage": self.engine.coverage.as_dict(), "offline": self.offline_status()}
 
     # --- recording from live --------------------------------------------
-    def start_recording(self) -> dict:
-        """Save everything the radio delivers, raw, as a SigMF recording."""
+    def start_recording(self, seconds: float | None = None) -> dict:
+        """Save everything the radio delivers, raw, as a SigMF recording. seconds: stop by itself."""
+        if seconds is not None and not 0.1 <= seconds <= 3600:
+            raise ValueError("The recording time must be between 0.1 s and an hour")
         with self._lock:
             a = self._require()
             if a.mode != "live":
@@ -772,10 +914,23 @@ class SessionManager:
             sid = self.layout.current()
             base = self.layout.recording_base(utc_now(), src.tuned_hz, sid)
             w = src.start_recording(base, description=f"Recorded live, tuned to {src.tuned_hz / 1e6:.3f} MHz"
-                                                       + (f" (session {sid})" if sid else ""))
+                                                       + (f" (session {sid})" if sid else ""), seconds=seconds)
             w.extra_global.update({**self.layout.session_tags(sid, "recording"), "tayf:tuned_hz": src.tuned_hz})
+            if not src.antenna_id:                   # say so; never guess it from the folder (it once called an antenna "50 ohm load")
+                w.extra_global["tayf:antenna_note"] = "No antenna was chosen in Live"
+            if seconds is not None:
+                threading.Thread(target=self._stop_at_limit, args=(src, w), name="recording-timer", daemon=True).start()
             self._changed()
             return src.recording_status()
+
+    def _stop_at_limit(self, src: LiveSource, writer) -> None:
+        while src._rec is writer:
+            if src.limit_reached():
+                with self._lock:
+                    if src._rec is writer:
+                        self.stop_recording()
+                return
+            time.sleep(0.05)
 
     def stop_recording(self) -> dict | None:
         """Finish the recording and add it to the recordings list."""
@@ -789,7 +944,7 @@ class SessionManager:
             self.last_saved = {"id": rid, "name": rec.name, "path": str(rec.meta_path),
                                "session": self.layout.session_of(rec.meta_path), "seconds": round(rec.duration_s, 1),
                                "mbytes": round(rec.n_samples * 2 / 1e6, 1),
-                               "segments": len(rec.meta["captures"])}
+                               "segments": sum(not c.get("tayf:settling") for c in rec.meta["captures"])}
             self._changed()
             return self.last_saved
 
@@ -797,7 +952,7 @@ class SessionManager:
         with self._lock:
             a = self.active
             if a is None:
-                return {"active": False, "rev": self.rev}
+                return {"active": False, "rev": self.rev, "last_saved": self.last_saved}
             src, pb, s = a.source, a.playback, a.source.settings
             st = {
                 "active": True, "session_id": a.id, "mode": a.mode, "rev": self.rev,
@@ -806,6 +961,7 @@ class SessionManager:
                 "settings": s.to_dict(), "health": self.health,
                 "detector": {"on": self.detect_on, "min_snr_db": self.det_cfg.min_snr_db,
                              "tracks": len(self.tracker.table()), "closed": len(self.closed_tracks)},
+                "listen": self._listen_status(), "stations_rev": self.stations.rev,
             }
             if a.mode == "recording":
                 st.update({
@@ -884,14 +1040,20 @@ class SessionManager:
             if "playing" in cmd:
                 if a.mode == "recording" and cmd["playing"] and src.position >= src.recording.n_samples:
                     src.seek(0)                         # play again from the start
+                    if self.listener:
+                        self.listener.jump(0)
                 pb.playing = bool(cmd["playing"])
             if a.mode == "scan":
                 self._control_scan(a, cmd)
             elif a.mode == "recording":
                 if "speed" in cmd:
                     pb.speed = float(np.clip(cmd["speed"], 0.05, 64))
+                    if pb.speed != 1.0:
+                        self.listen_stop("Sound plays only at normal speed (1×)")
                 if "seek_s" in cmd:
                     src.seek(float(cmd["seek_s"]))
+                    if self.listener:
+                        self.listener.jump(src.position)
             else:
                 if "sample_rate_hz" in cmd:
                     if float(cmd["sample_rate_hz"]) not in SAMPLE_RATES:
@@ -1013,6 +1175,14 @@ class SessionManager:
             n = self._samples_per_frame(a)
             if a.mode == "live":
                 n = min(n, MAX_SAMPLES_PER_FRAME)   # live never needs more than it processes
+            elif self.listener and self.listener.ended is None:     # the picture follows the sound
+                ahead = self.listener.audible - a.source.position
+                if ahead > 0.5 * a.source.settings.sample_rate_hz:
+                    a.source.position += ahead - n
+                elif ahead < a.playback.nfft:
+                    return None
+                else:
+                    n = ahead
             block = a.source.read_block(n)
             if block is None or len(block) < a.playback.nfft:
                 if a.mode == "recording":

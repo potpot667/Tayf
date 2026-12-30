@@ -4,8 +4,9 @@
       sessions/<dd-mm-yyyy-place[-note]>/     one folder per recording session (a sitting, one setup)
         session.json                           date, place, note, antenna, remarks
         labels.csv                             every label of the session (also inside each file)
-        recordings/<yyyy-mm-dd_hh-mm-ss>_<f>MHz.sigmf-meta|-data          Record button: full span, raw
-        captures/<yyyy-mm-dd_hh-mm-ss>_<f>MHz_obs<id>.sigmf-meta|-data    saved Inspector / burst captures
+        recordings/<yyyy-mm-dd_hh-mm-ss>_<f>MHz[_<name>].sigmf-meta|-data      Record button: full span, raw
+        captures/<yyyy-mm-dd_hh-mm-ss>_<f>MHz_obs<id>[_<name>].sigmf-meta|-data  saved Inspector / burst captures
+        captures/raw/<same>_raw.sigmf-meta|-data    the untouched full-span samples a live capture was cut from
       unsorted/recordings|captures/            made while no session was set
       test-signals/                            synthetic recordings ("Test signals" buttons)
       receiver/profile.json (+ history/)       the HackRF's fingerprint
@@ -121,6 +122,32 @@ class Layout:
             s.pop("_day")
         return out
 
+    def similar_today(self, sid: str, antenna: str | None) -> list[str]:
+        """Folders of the same day and place that look like the same sitting (same antenna, or not known).
+        Training treats every folder as an independent session, so one sitting must stay in one folder."""
+        new = parse_session(sid)
+        out = []
+        for s in self.list_sessions():
+            if s["id"] != sid and s["date"] == new["date"].isoformat() and s["place"] == new["place"]:
+                if not antenna or not s.get("antenna") or s["antenna"] == antenna:
+                    out.append(s["id"])
+        return out
+
+    def remove_if_empty(self, sid: str | None) -> bool:
+        """Remove a session folder that holds no recording or capture any more (never the current one,
+        never one with files of the user's own in it)."""
+        if not sid or sid == self.current():
+            return False
+        d = self.session_dir(sid)
+        if not d.exists() or any(f.name not in ("session.json", "labels.csv") for f in d.rglob("*") if f.is_file()):
+            return False
+        for f in ("session.json", "labels.csv"):
+            (d / f).unlink(missing_ok=True)
+        for sub in sorted((x for x in d.rglob("*") if x.is_dir()), key=lambda x: -len(x.parts)):
+            sub.rmdir()
+        d.rmdir()
+        return True
+
     def current(self) -> str | None:
         """The session new recordings and saved captures go into (None: unsorted)."""
         try:
@@ -179,6 +206,7 @@ class Layout:
         """Write what a saved capture is into its own SigMF header: session, receiver, how it was
         captured, and the Inspector's measurements (the file explains itself without the database).
         r = the inspection result (or the stored measurements + "settings")."""
+        from .db import prediction_of
         meta = json.loads(Path(meta_path).read_text())
         s = r.get("settings") or {}
         b = r.get("bursts") or {}
@@ -190,15 +218,17 @@ class Layout:
             "tayf:trigger": r.get("trigger"),
             "tayf:requested_hz": r.get("requested_hz"), "tayf:requested_bw_hz": r.get("requested_bw_hz"),
             "tayf:radio_mode": r.get("mode"), "tayf:origin": origin,
-            "core:hw": s.get("hardware"), "tayf:antenna_id": s.get("antenna_id"),
+            "core:hw": s.get("hardware"),
+            "tayf:antenna_id": s.get("antenna_id"),          # as chosen; never guessed from the folder
             "tayf:amp_on": s.get("amp_on"), "tayf:lna_gain_db": s.get("lna_gain_db"), "tayf:vga_gain_db": s.get("vga_gain_db"),
             "tayf:radio_sample_rate_hz": s.get("sample_rate_hz"), "tayf:radio_lo_hz": s.get("center_freq_hz"),
-            "tayf:measured": {"f_center_hz": r.get("f_center_hz"), "obw_hz": r.get("obw_hz"), "bw26_hz": r.get("bw26_hz"),
+            "tayf:measured": {"f_center_hz": r.get("f_center_hz"), "f_lo_hz": r.get("f_lo_hz"), "f_hi_hz": r.get("f_hi_hz"), "obw_hz": r.get("obw_hz"), "bw26_hz": r.get("bw26_hz"),
                               "snr_db": r.get("snr_db"), "power_dbfs": r.get("power_dbfs"),
                               "carrier_fraction": r.get("carrier_fraction"), "continuous": b.get("continuous"),
                               "bursts": b.get("count"), "burst_unit": b.get("unit"), "burst_ms": b.get("length_ms"),
                               "period_ms": b.get("period_ms"),
                               "hints": [h.get("name") if isinstance(h, dict) else str(h) for h in r.get("hints") or []]},
+            "tayf:prediction": prediction_of(r) if r.get("modulation") else None,     # the model's word; labels are annotations
             # the filtered channel cannot show clipping or lost samples any more: keep the capture's own record
             **({"tayf:acquisition": r["acquisition"], "tayf:preprocessing": r.get("preprocessing")} if r.get("acquisition") else {}),
             "core:description": f"Tayf capture #{oid}: {(r.get('f_center_hz') or 0) / 1e6:.4f} MHz, "
@@ -209,15 +239,17 @@ class Layout:
         if q and q["continuity"] == "unknown":
             g.pop("tayf:discontinuities", None)
         elif q:
-            g["tayf:discontinuities"] = [{"sample": int(d["t_ms"] / 1e3 * g["core:sample_rate"]), "kind": d["kind"], "lost": d["lost"]}
+            g["tayf:discontinuities"] = [{"sample": int(d["t_ms"] / 1e3 * g["core:sample_rate"]), "kind": d["kind"], "lost": d["lost"],
+                                          **{k: d[k] for k in ("lost_s", "estimated") if k in d}}
                                          for d in q["discontinuities"]]
         Path(meta_path).write_text(json.dumps(meta, indent=2))
 
     # ------------------------------------------------------------ finding files
     def recording_folders(self) -> list[Path]:
         """Every folder whose recordings the dashboard lists."""
-        out = [d / "recordings" for d in sorted(self.sessions.glob("*"))] if self.sessions.exists() else []
-        return [p for p in out + [self.unsorted / "recordings", self.test_signals] if p.exists()]
+        homes = (sorted(self.sessions.glob("*")) if self.sessions.exists() else []) + [self.unsorted]
+        out = [d / "recordings" for d in homes] + [d / "captures" / "raw" for d in homes]
+        return [p for p in out + [self.test_signals] if p.exists()]
 
     def all_meta_files(self) -> list[Path]:
         """Every real recording and capture (labelling, datasets); not the test signals."""

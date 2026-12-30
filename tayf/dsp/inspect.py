@@ -26,6 +26,7 @@ import numpy as np
 from scipy import fft as sp_fft
 from scipy import ndimage
 
+from . import fast
 from .detect import fcme, threshold_factor
 from .preprocess import INSPECTOR_V1, cut
 from scipy import signal as sps
@@ -145,8 +146,15 @@ class Inspection:
     bw26_reliable: bool = True                   # False: the -26 dB points are in the noise (or only part was seen)
     neighbour_hz: float | None = None            # a stronger signal's peak outside the chosen width (same scale as f_center_hz)
 
+    # Edges of the 99 % occupied bandwidth, absolute: 0.5 % of the power lies below f_lo_hz, 0.5 % above f_hi_hz.
+    # Not f_center_hz -/+ half the width: the centre is the power's centre of mass, lopsided signals differ.
+    f_lo_hz: float | None = None
+    f_hi_hz: float | None = None
+
     def to_dict(self) -> dict:
-        return asdict(self)
+        d = {f: getattr(self, f) for f in self.__dataclass_fields__}     # the views hold tens of thousands of numbers: not copied one by one
+        d["bursts"] = asdict(self.bursts)
+        return d
 
 
 def _thin(a: np.ndarray, n: int = MAX_POINTS) -> np.ndarray:
@@ -158,7 +166,7 @@ def _minmax(t: np.ndarray, ys: list, n: int) -> tuple:
     its max (drawn as a vertical stroke). Plain decimation (every k-th sample) would
     skip most of a pulse train and could even show a false (aliased) pattern."""
     if len(t) <= n:
-        return t, ys
+        return t[:], ys
     k = int(np.ceil(len(t) / (n // 2)))
     m = len(t) // k * k
     tt = np.repeat(t[:m:k], 2)
@@ -169,6 +177,20 @@ def _minmax(t: np.ndarray, ys: list, n: int) -> tuple:
     return tt, out
 
 
+class _Times:
+    """np.arange(a, b) / fs * 1e3, computed only where it is read."""
+
+    def __init__(self, a: int, b: int, fs: float):
+        self.a, self.b, self.fs = a, b, fs
+
+    def __len__(self) -> int:
+        return self.b - self.a
+
+    def __getitem__(self, k: slice) -> np.ndarray:
+        lo, hi, st = k.indices(len(self))
+        return np.arange(self.a + lo, self.a + hi, st) / self.fs * 1e3
+
+
 def time_views(series: dict, t0_s: float | None = None, t1_s: float | None = None, n: int = MAX_POINTS) -> dict:
     """Envelope, I/Q and instantaneous frequency between t0 and t1 (seconds into the
     capture), at full resolution when few samples are in view, min/max-decimated otherwise.
@@ -177,15 +199,15 @@ def time_views(series: dict, t0_s: float | None = None, t1_s: float | None = Non
     N = len(series["env"])
     a = 0 if t0_s is None else int(np.clip(round(t0_s * fs), 0, N - 2))
     b = N if t1_s is None else int(np.clip(round(t1_s * fs), a + 2, N))
-    t = np.arange(a, b) / fs * 1e3
+    t = _Times(a, b, fs)
     te, (env,) = _minmax(t, [series["env"][a:b]], n)
     tq, (i, q) = _minmax(t, [series["yb"][a:b].real, series["yb"][a:b].imag], n)
     inst = series["inst"][a:min(b, len(series["inst"]))]
-    tf, (fhz,) = _minmax(t[:len(inst)], [inst], n)
+    tf, (fhz,) = _minmax(_Times(a, a + len(inst), fs), [inst], n)
     return {
         "t0_ms": round(a / fs * 1e3, 6), "t1_ms": round(b / fs * 1e3, 6), "full_ms": round(N / fs * 1e3, 6),
         "decimated": bool(len(t) > n), "sample_us": round(1e6 / fs, 3),
-        "envelope": {"t_ms": te.round(6).tolist(), "db": np.round(10 * np.log10(env + 1e-30), 2).tolist(),
+        "envelope": {"t_ms": te.round(6).tolist(), "db": np.round(10 * np.log10(np.asarray(env, float) + 1e-30), 2).tolist(),
                      "on_db": series["on_db"]},
         "iq": {"t_ms": tq.round(6).tolist(), "i": i.round(5).tolist(), "q": q.round(5).tolist()},
         "inst_freq": {"t_ms": tf.round(6).tolist(), "hz": np.round(fhz, 1).tolist()},
@@ -209,6 +231,13 @@ def channelize(x: np.ndarray, fs: float, offset_hz: float, width_hz: float) -> t
     Much faster than mixing + a long decimation filter on millions of samples; the
     outer 10 % of the kept band is tapered so the cut does not ring."""
     return cut(x, fs, offset_hz, INSPECTOR_V1, width_hz=width_hz)
+
+
+def _channel(x: np.ndarray, fs: float, offset_hz: float, width_hz: float) -> tuple[np.ndarray, float]:
+    """channelize(); a signal so wide that nothing is cut away is only shifted (to the same FFT bin), without two FFTs."""
+    if fs // max(INSPECTOR_V1.ratio * width_hz, INSPECTOR_V1.min_width_hz) <= 1:
+        return fast.shift(x, round(offset_hz / fs * len(x)) / len(x)), fs
+    return channelize(x, fs, offset_hz, width_hz)
 
 
 def own_signal(f: np.ndarray, sig: np.ndarray, width_hz: float) -> np.ndarray:
@@ -278,7 +307,7 @@ def split_neighbours(f: np.ndarray, p: np.ndarray, noise: float, mine: np.ndarra
 def _wider_signal(x: np.ndarray, fs: float, offset_hz: float, level: float) -> tuple[float, float | None]:
     """(noise density of the whole capture, width of the signal the selection lies in, or None): the stretch around
     offset_hz where the smoothed spectrum stays within INSIDE_DB of the selection's own level."""
-    f, p = sps.welch(x, fs, nperseg=2048, return_onesided=False, detrend=False)
+    f, p = fast.welch(x, fs, 2048)
     f, p = np.fft.fftshift(f), np.fft.fftshift(p)
     ok = np.abs(f) < SPAN_FRAC * fs
     f, p = f[ok], p[ok]
@@ -293,28 +322,28 @@ def _wider_signal(x: np.ndarray, fs: float, offset_hz: float, level: float) -> t
     return floor, float((b[-1] - b[0] + 1) * (f[1] - f[0]))
 
 
-def _bandwidths(f: np.ndarray, p: np.ndarray, noise: float, sig: np.ndarray) -> tuple[float, float, float, float]:
-    """(centre, 99 % OBW, -26 dB BW, signal power) from a channel PSD (linear, per Hz).
+def _bandwidths(f: np.ndarray, p: np.ndarray, noise: float, sig: np.ndarray) -> tuple[float, float, float, float, float, float]:
+    """(centre, 99 % OBW, -26 dB BW, signal power, lower edge, upper edge of the OBW) from a channel PSD (linear, per Hz).
     Only the bins FCME judged to be signal count: summing (power - noise) over every
     bin would add up the noise's own fluctuations and inflate the bandwidth."""
     df = f[1] - f[0]
     s = np.where(sig, np.clip(p - noise, 0, None), 0.0)
     total = s.sum()
     if total <= 0:
-        return 0.0, 0.0, 0.0, 0.0
+        return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
     c = np.cumsum(s) / total
     lo, hi = np.interp([0.005, 0.995], c, f)
     centre = float(np.sum(f * s) / total)
     pk = np.where(sig, p, 0.0)
     above = np.where(sig & (p >= pk.max() * 10 ** (-26 / 10)))[0]
     bw26 = float((above[-1] - above[0] + 1) * df)
-    return centre, float(hi - lo), bw26, float(total * df)
+    return centre, float(hi - lo), bw26, float(total * df), float(lo), float(hi)
 
 
 def _mavg(x: np.ndarray, w: int) -> np.ndarray:
     """Moving average over w samples, centred; linear time whatever w is (a direct
     convolution with a 1 ms window at 20 MS/s took ~50 s per inspection)."""
-    return ndimage.uniform_filter1d(np.asarray(x, dtype=np.float64), size=max(1, int(w)), mode="nearest")
+    return fast.mavg(x, w)
 
 
 def _fill_runs(mask: np.ndarray, value: bool, min_len: int) -> np.ndarray:
@@ -342,6 +371,37 @@ def _band_filter(fa: np.ndarray, cutoff: float) -> np.ndarray:
     return np.where(fa <= cutoff, 1.0, np.where(fa < 2 * cutoff, np.cos(np.pi / 2 * (fa - cutoff) / cutoff) ** 2, 0.0))
 
 
+def _band(n: int, fs: float, cutoff: float, centre: float = 0.0, lo: float = -np.inf, hi: float = np.inf) -> tuple[np.ndarray, float]:
+    """(_band_filter around `centre` on the n FFT bins, its noise bandwidth in Hz); 0 outside lo < f < hi. Computed only where it is not 0."""
+    H, df, total = np.zeros(n, np.float32), fs / n, 0.0
+    w = min(2 * cutoff, fs / 2)
+    a, b = int(np.ceil((centre - w) / df)), int(np.floor((centre + w) / df)) + 1
+    b = min(b, a + n)
+    fa, fb = int(np.ceil((centre - cutoff) / df)) + 1, int(np.floor((centre + cutoff) / df))      # flat between these bins
+    inside = lo <= -fs / 2 and hi >= fs / 2
+    for i, j, flat in ((a, min(max(fa, a), b), False), (min(max(fa, a), b), max(min(fb, b), min(max(fa, a), b)), True), (max(min(fb, b), min(max(fa, a), b)), b, False)):
+        for i in range(i, j, 1 << 20):
+            z = min(j, i + (1 << 20))
+            if flat and i >= 0 and z <= n // 2 and (inside or (lo < i * df and z * df < hi)):       # all ones, nothing cut
+                H[i:z] = 1.0
+                total += z - i
+                continue
+            if flat and z <= 0 and i >= -(n // 2) and (inside or (lo < i * df and z * df < hi)):
+                H[n + i:n + z] = 1.0
+                total += z - i
+                continue
+            k = np.arange(i, z)
+            h = np.ones(len(k)) if flat else _band_filter(np.abs(k * df - centre), cutoff)
+            if not inside:
+                f = (k * df + fs / 2) % fs - fs / 2
+                h[(f <= lo) | (f >= hi)] = 0.0
+            total += float(np.dot(h, h))
+            q = k[0] % n
+            m = min(len(k), n - q)                    # past the last bin it goes on at the first
+            H[q:q + m], H[:len(k) - m] = h[:m], h[m:]
+    return H, total / n * fs
+
+
 def _noise_burst_rate(fsc: float, cutoff: float, noise: float, w_sm: int, noise_power: float, min_run: int) -> float:
     """Bursts per second that noise ALONE produces with these settings (density `noise` per Hz,
     the same band filter, smoothing, threshold and gap rules). Simulated on <= 0.1 s."""
@@ -358,44 +418,51 @@ def _bursts(env: np.ndarray, fs_env: float, noise_power: float, min_run: int = M
             frames: bool = True, slow_rule: bool = True) -> tuple[Bursts, np.ndarray]:
     on_thr, off_thr = noise_power * 10 ** (ON_DB / 10), noise_power * 10 ** (OFF_DB / 10)
     # Hysteresis without a loop: every stretch above +3 dB that reaches +6 dB somewhere is "on"
-    lab, _ = ndimage.label(env > off_thr)
-    hit = np.unique(lab[env > on_thr])
-    on = np.isin(lab, hit[hit > 0])
+    n = len(env)
+    s, e = fast.runs(env > off_thr)
+    hit = fast.over_runs(np.maximum, env, s, e) > on_thr
+    s, e = s[hit], e[hit]
     # Edges at half power (-3 dB) of each burst's own level, not near the noise:
     # a strong burst's edges ramp down over several samples (filter transition), and a
     # threshold just above the noise would make every burst look longer.
-    lab, nb = ndimage.label(on)
-    if nb:
+    if len(s):
         # the burst's level: a high percentile, so a region that spans several bursts and
         # the gaps between them is still judged by the bursts
-        level = ndimage.labeled_comprehension(env, lab, np.arange(1, nb + 1), lambda v: np.percentile(v, 90),
-                                              float, 0.0)
-        cut = np.r_[0.0, level / 2][lab]
-        on &= env >= cut
-    # Blips and dips shorter than the envelope can resolve are noise, not bursts or gaps
-    on = _fill_runs(on, False, min_run)      # close gaps shorter than min_run (inside bursts)
-    on = _fill_runs(on, True, min_run)       # remove blips shorter than min_run
-    duty = float(on.mean())
-    on_power = round(float(10 * np.log10(env[on].mean() + 1e-30)), 1) if on.any() else None
-    # Continuous or not is judged on a 1 ms average: a weak continuous signal flickers
-    # around the threshold sample by sample, but its average stays clearly above the noise.
-    w = max(1, int(1e-3 * fs_env))
-    slow = _mavg(env, w)
-    if duty > 0.97 or (slow_rule and (slow > off_thr).mean() > 0.97):
-        return Bursts(True, 0, duty, on_power_dbfs=on_power), np.ones(len(env), bool)
-    return _burst_stats(on, env, fs_env, min_run, frames)
+        level = np.array([_p90(env[a:b]) for a, b in zip(s, e)])
+        s, e = fast.runs(env >= fast.paint(n, s, e, (level / 2).astype(env.dtype), np.inf))
+    # Blips and dips shorter than the envelope can resolve are noise, not bursts or gaps:
+    # close gaps shorter than min_run (inside bursts), remove blips shorter than min_run
+    s, e = fast.fill_runs(s, e, min_run)
+    n_on = int((e - s).sum())
+    duty = n_on / n
+    on_power = round(float(10 * np.log10(fast.over_runs(np.add, env, s, e, np.float64).sum() / n_on + 1e-30)), 1) if n_on else None
+    if duty > 0.97 or (slow_rule and _slowly_on(env, fs_env, off_thr)):
+        return Bursts(True, 0, duty, on_power_dbfs=on_power), np.ones(n, bool)
+    return _burst_stats(fast.paint(n, s, e), env, fs_env, min_run, frames)
+
+
+def _p90(v: np.ndarray) -> float:
+    """np.percentile(v, 90)"""
+    q = 0.9 * (len(v) - 1)
+    k = int(q)
+    if k + 1 >= len(v):
+        return float(v.max())
+    a = np.partition(v, (k, k + 1))
+    return float(a[k]) + (float(a[k + 1]) - float(a[k])) * (q - k)
+
+
+def _slowly_on(env: np.ndarray, fs_env: float, off_thr: float) -> bool:
+    """Continuous or not is judged on a 1 ms average: a weak continuous signal flickers
+    around the threshold sample by sample, but its average stays clearly above the noise."""
+    return bool((_mavg(env, max(1, int(1e-3 * fs_env))) > off_thr).mean() > 0.97)
 
 
 def _burst_stats(on: np.ndarray, env: np.ndarray, fs_env: float, min_run: int, frames: bool = True) -> tuple[Bursts, np.ndarray]:
     """Lengths, gaps, period and frames of the bursts in an on/off mask."""
-    duty = float(on.mean())
-    on_power = round(float(10 * np.log10(env[on].mean() + 1e-30)), 1) if on.any() else None
-    edges = np.diff(on.astype(int))
-    starts, ends = np.where(edges == 1)[0] + 1, np.where(edges == -1)[0] + 1
-    if on[0]:
-        starts = np.r_[0, starts]
-    if on[-1]:
-        ends = np.r_[ends, len(on)]
+    starts, ends = fast.runs(on)
+    n_on = int((ends - starts).sum())
+    duty = n_on / len(on)
+    on_power = round(float(10 * np.log10(fast.over_runs(np.add, env, starts, ends, np.float64).sum() / n_on + 1e-30)), 1) if n_on else None
     # ignore a burst cut by the start or end of the capture when measuring lengths
     full = [(a, b) for a, b in zip(starts, ends) if a > 0 and b < len(on)]
     ms = lambda v: round(float(v) / fs_env * 1e3, 3)
@@ -448,12 +515,17 @@ def _calm_bursts(pw: np.ndarray, fs: float, noise_bw: float, noise_power: float,
       - the main bursts (within MAIN_DB of the strongest) and their gaps are at least CLEAR_LEN times its own averaging long.
     If none fits, the one that hides least."""
     looks = lambda k: max(ENV_WIN if k <= 4 else 1, int(np.ceil(k * fs / noise_bw)))
-    fine = np.percentile(_mavg(pw, looks(4))[::max(1, looks(4) // 2)], 99) >= noise_power * 10 ** (FINE_DB / 10)
-    silent = _mavg(pw, looks(2 if fine else 4)) < noise_power * 10 ** (OFF_DB / 10)
-    e8 = _mavg(pw, looks(8))
-    e_loud = np.where(e8 > noise_power * 10 ** (ON_DB / 10), e8, 0.0)
-    loud_lab, n_loud = ndimage.label(e_loud > 0)
-    loud_e = np.bincount(loud_lab.ravel(), weights=e_loud.ravel(), minlength=n_loud + 1)[1:]
+    made = {}
+
+    def smooth(w):                                    # the same averaging is asked for more than once
+        if w not in made:
+            made[w] = _mavg(pw, w)
+        return made[w]
+    fine = np.percentile(smooth(looks(4))[::max(1, looks(4) // 2)], 99) >= noise_power * 10 ** (FINE_DB / 10)
+    silent = smooth(looks(2 if fine else 4)) < noise_power * 10 ** (OFF_DB / 10)
+    e8 = smooth(looks(8))
+    ls, le = fast.runs(e8 > noise_power * 10 ** (ON_DB / 10))
+    loud_e = fast.over_runs(np.add, e8, ls, le, np.float64)
     total = float(loud_e.sum())
     keyed = silent.mean() > KEYED_SILENCE            # silent a large share of the time: on/off keying, however fast
     best = None
@@ -461,25 +533,25 @@ def _calm_bursts(pw: np.ndarray, fs: float, noise_bw: float, noise_power: float,
         w = looks(k)
         if w > len(pw) // 4:
             continue
-        env = _mavg(pw, w)
+        env = smooth(w)
         b, on = _bursts(env, fs, noise_power, min_run=max(min_run, w // 2), frames=frames, slow_rule=False)
         # "continuous because its 1 ms average never reaches the noise" is for weak or fading signals, not for
         # strong packets over a faint background
         if not keyed and not b.continuous and not (on.any() and env[on].mean() >= 10 ** (PACKET_CONTRAST_DB / 10) * env[~on].mean()):
-            b, on = _bursts(env, fs, noise_power, min_run=max(min_run, w // 2), frames=frames)
+            if _slowly_on(env, fs, noise_power * 10 ** (OFF_DB / 10)):
+                b, on = Bursts(True, 0, b.duty, on_power_dbfs=b.on_power_dbfs), np.ones(len(env), bool)
         n_on = int(on.sum())
         # loud stretches with no burst at all in them (the reference's own blur reaches past every edge: not a miss)
-        hit = np.bincount(loud_lab[on], minlength=n_loud + 1)[1:] > 0 if n_loud else np.zeros(0, bool)
+        hit = fast.over_runs(np.logical_or, on, ls, le).astype(bool)
         missed = float(loud_e[~hit].sum()) / total if total > 0 else 0.0
         # noise makes a weak burst look silent now and then: about 2 (noise / burst power)^2 of it (6 % at 8 dB, 0.8 % at 12 dB)
         hidden = max(0.0, (silent & on).sum() / n_on - 2 * (noise_power / float(pw[on].mean())) ** 2) if n_on else 0.0
         unresolved = 0.0
         if n_on and not b.continuous:
-            lab, m = ndimage.label(on)
-            pk = np.asarray(ndimage.maximum(env, lab, np.arange(1, m + 1)))
-            main = np.r_[False, pk >= pk.max() * 10 ** (-MAIN_DB / 10)][lab]
-            d = np.flatnonzero(np.diff(np.r_[False, main, False].astype(np.int8)))
-            ln, gp = d[1::2] - d[::2], d[2::2] - d[1:-1:2]
+            bs, be = fast.runs(on)
+            pk = fast.over_runs(np.maximum, env, bs, be)
+            main = pk >= pk.max() * 10 ** (-MAIN_DB / 10)
+            ln, gp = (be - bs)[main], bs[main][1:] - be[main][:-1]
             short = np.percentile(ln, 10) < CLEAR_LEN * w or (len(gp) > 0 and np.percentile(gp, 10) < CLEAR_LEN * w)
             unresolved = SILENT_MAX if short else 0.0
         cost = max(missed, hidden) + unresolved
@@ -498,19 +570,18 @@ def _drop_noise_bursts(on: np.ndarray, env: np.ndarray, fs: float, H, noise: flo
     capture with the same settings is dropped (the old check compared the NUMBER of bursts and threw clean long packets away with the blips)."""
     n = int(min(max(len(on), 1 << 14), 2_000_000))
     rng = np.random.default_rng(12345)
-    z = np.sqrt(noise * fs / 2) * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
-    e = _mavg(np.abs(sp_fft.ifft(sp_fft.fft(z, workers=-1) * H(np.fft.fftfreq(n, 1 / fs)), workers=-1)) ** 2, w)
+    z = (np.sqrt(noise * fs / 2) * (rng.standard_normal(n) + 1j * rng.standard_normal(n))).astype(np.complex64)
+    e = _mavg(fast.power(sp_fft.ifft(sp_fft.fft(z) * H(n))), w)
     b, o = _bursts(e, fs, noise_power, min_run=min_run, frames=False)
     if b.continuous or not o.any():
         return on, 0
-    lab, m = ndimage.label(o)
-    longest, strongest = np.bincount(lab.ravel())[1:].max(), e[o].max()
-    lab, m = ndimage.label(on)
-    if not m:
+    os_, oe = fast.runs(o)
+    longest, strongest = (oe - os_).max(), e[o].max()
+    s, t = fast.runs(on)
+    if not len(s):
         return on, 0
-    ln, pk = np.bincount(lab.ravel(), minlength=m + 1)[1:], ndimage.maximum(env, lab, np.arange(1, m + 1))
-    bad = (ln <= BLIP_LEN * longest) & (np.asarray(pk) <= strongest * 10 ** (BLIP_DB / 10))
-    return on & ~np.r_[False, bad][lab], int(bad.sum())
+    bad = (t - s <= BLIP_LEN * longest) & (fast.over_runs(np.maximum, env, s, t) <= strongest * 10 ** (BLIP_DB / 10))
+    return fast.paint(len(on), s[~bad], t[~bad]), int(bad.sum())
 
 
 def _spectrum_while_on(y: np.ndarray, fs: float, on: np.ndarray, nfft_max: int):
@@ -598,28 +669,36 @@ def _am(yb: np.ndarray, fs: float, noise_power: float) -> tuple[float, float | N
 
 def _symbol_rate(y: np.ndarray, fs: float, obw: float) -> tuple[float, float] | None:
     """The spectral line of |y|^2 at the symbol rate (linear modulations only)."""
-    e = np.abs(y) ** 2
-    e = e - e.mean()
-    n = 1 << int(np.ceil(np.log2(len(e))))
-    spec = np.abs(np.fft.rfft(e * np.hanning(len(e)), n))
-    f = np.fft.rfftfreq(n, 1 / fs)
-    band = (f > 0.25 * obw) & (f < 1.3 * obw) & (f < 0.45 * fs)
-    if band.sum() < 8:
+    n = 1 << int(np.ceil(np.log2(len(y))))
+    a, b = int(np.floor(0.25 * obw * n / fs)) + 1, int(np.ceil(min(1.3 * obw, 0.45 * fs) * n / fs))      # the bins between
+    if b - a < 8:
         return None
-    k = np.argmax(np.where(band, spec, 0))
-    line_db = 20 * np.log10(spec[k] / (np.median(spec[band]) + 1e-20))
-    return (float(f[k]), float(line_db)) if line_db > SYMBOL_LINE_DB else None
+    band = _envelope_lines(y, n, a, b)
+    k = int(np.argmax(band))
+    line_db = 20 * np.log10(band[k] / (np.median(band) + 1e-20))
+    return (float((a + k) * fs / n), float(line_db)) if line_db > SYMBOL_LINE_DB else None
+
+
+def _envelope_lines(y: np.ndarray, n: int, a: int, b: int) -> np.ndarray:
+    """Bins a to b of the (Hann) spectrum of |y|^2 without its mean, n points."""
+    e = fast.power(y)
+    e -= e.mean(dtype=np.float64).astype(e.dtype)
+    m = len(e)
+
+    def f(i, j):
+        e[i:j] *= (0.5 - 0.5 * np.cos(2 * np.pi / (m - 1) * np.arange(i, j))).astype(e.dtype)
+    fast.pieces(f, m)
+    return np.abs(sp_fft.rfft(e, n)[a:b])
 
 
 def _line_db_at(y: np.ndarray, fs: float, f0: float) -> float | None:
     """Strength of the |y|^2 spectral line at f0 over its surroundings (+-20 % of f0), in dB."""
     if len(y) < 4096:
         return None
-    e = np.abs(y) ** 2
-    e = e - e.mean()
-    n = 1 << int(np.ceil(np.log2(len(e))))
-    spec = np.abs(np.fft.rfft(e * np.hanning(len(e)), n))
-    f = np.fft.rfftfreq(n, 1 / fs)
+    n = 1 << int(np.ceil(np.log2(len(y))))
+    lo = max(0, int(0.8 * f0 * n / fs) - 1)
+    spec = _envelope_lines(y, n, lo, min(n // 2 + 1, int(1.2 * f0 * n / fs) + 4))
+    f = (lo + np.arange(len(spec))) * fs / n
     near = (np.abs(f - f0) < 0.2 * f0) & (np.abs(f - f0) > 3 * fs / n)
     if near.sum() < 8:
         return None
@@ -658,14 +737,15 @@ def _constellation(y: np.ndarray, fs: float, rs: float) -> tuple[np.ndarray, int
 
 
 def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned_hz: float = 0.0,
-            fixes: Fixes = Fixes(), _on_only: bool = True) -> Inspection:
+            fixes: Fixes = Fixes(), _on_only: bool = True, _made: tuple | None = None) -> Inspection:
     """Measure the signal at `offset_hz` (relative to the I/Q's centre), about `width_hz` wide."""
-    y, fsc = channelize(x, fs, offset_hz, width_hz)
+    y, fsc = _made[0] if _made else _channel(x, fs, offset_hz, width_hz)
     dec = int(round(fs / fsc))
     notes = []
     # 2. spectrum of the channel
     nfft = int(min(4096, max(256, 2 ** np.floor(np.log2(len(y) / 8)))))
-    f, p = sps.welch(y, fsc, nperseg=nfft, return_onesided=False, scaling="density", detrend=False)
+    f, p = _made[1] if _made else fast.welch(y, fsc, nfft)
+    made = ((y, fsc), (f, p), _made[2] if _made else fast.fft(y))
     f, p = np.fft.fftshift(f), np.fft.fftshift(p)
     # analysed: inside the channel's untapered part AND inside the trusted part of the capture
     # (bins beyond the span's edge are filter roll-off, or wrapped around from the other side)
@@ -678,15 +758,13 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     on_scale, act_share = 1.0, 1.0
     if fixes.activity_first and _on_only:
         n0, _ = fcme(p, threshold_factor(1e-3, k_eff), 0.1)
-        fb = np.fft.fftfreq(len(y), 1 / fsc)
-        H0 = _band_filter(np.abs(fb), max(width_hz / 2, 500.0)) * (np.abs(fb + offset_hz) < SPAN_FRAC * fs)
-        bw0 = float(np.mean(H0 ** 2)) * fsc
+        H0, bw0 = _band(len(y), fsc, max(width_hz / 2, 500.0), 0.0, -SPAN_FRAC * fs - offset_hz, SPAN_FRAC * fs - offset_hz)
         if bw0 > 0:
-            pw0 = np.abs(sp_fft.ifft(sp_fft.fft(y, workers=-1) * H0, workers=-1)) ** 2
+            pw0 = fast.power(fast.fft(made[2] * H0, inverse=True))
             run0 = max(MIN_RUN, int(2 * fsc / max(width_hz, 1e3)))
             b0, on0, w0 = _calm_bursts(pw0, fsc, bw0, n0 * bw0, run0, frames=False)
             if not b0.continuous and on0.any():
-                on0, _ = _drop_noise_bursts(on0, _mavg(pw0, w0), fsc, lambda q: _band_filter(np.abs(q), max(width_hz / 2, 500.0)),
+                on0, _ = _drop_noise_bursts(on0, _mavg(pw0, w0), fsc, lambda m: _band(m, fsc, max(width_hz / 2, 500.0))[0],
                                             n0, w0, n0 * bw0, max(run0, w0 // 2))
             # a steady signal just under the threshold also has "loud" moments, but no silence between them
             if not b0.continuous and 0 < on0.mean() < ON_ONLY_BELOW and pw0[on0].mean() >= 10 ** (CONTRAST_DB / 10) * pw0[~on0].mean():
@@ -712,7 +790,7 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     peak = p[mine].max() if mine.any() else 0.0
     if (~clean & ~mine & (p > noise * 10 ** (OTHER_MIN_DB / 10)) & (p > peak * 10 ** (-OTHER_MAX_BELOW_DB / 10))).any():
         notes.append("Other signals share this channel; only the one at the requested frequency is measured.")
-    centre, obw, bw26, sig_power = _bandwidths(f, p, noise, mine)
+    centre, obw, bw26, sig_power, edge_lo, edge_hi = _bandwidths(f, p, noise, mine)
     peak_own = float(p[mine].max()) if mine.any() else 0.0
     # Wider than the width asked for: the signal reaches the edge of what is analysed, or
     # its occupied bandwidth is well over the request. Only a slice of it is seen (an FM
@@ -738,16 +816,15 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     # 3. bursts, on the envelope of the signal's own band only (a narrow signal then
     #    competes with little noise; its edges can't be sharper than ~1/bandwidth anyway)
     cutoff = max(0.8 * obw, 2 * fsc / len(y), 500.0)
-    yc = (y * np.exp(-2j * np.pi * centre / fsc * np.arange(len(y), dtype=np.float64))).astype(np.complex64)
-    Y = sp_fft.fft(yc, workers=-1)                     # the signal centred at 0 Hz
-    fa = np.abs(np.fft.fftfreq(len(y), 1 / fsc))
-    # flat to the cutoff, then a cosine roll-off to 2x: a sharp edge would ring between bursts
-    Y *= _band_filter(fa, cutoff)
-    yb = sp_fft.ifft(Y, workers=-1).astype(np.complex64)   # the signal's band only, centred at 0 Hz
-    env = _mavg(np.abs(yb) ** 2, ENV_WIN)
+    # flat to the cutoff, then a cosine roll-off to 2x: a sharp edge would ring between bursts.
+    # Filtered around the centre, then the centre is moved to 0 Hz (one FFT of the channel serves both searches)
+    H, band_hz = _band(len(y), fsc, cutoff, centre)
+    yb = fast.shift(fast.fft(made[2] * H, inverse=True), centre / fsc)     # the signal's band only, centred at 0 Hz
+    pw = fast.power(yb)
+    env = _mavg(pw, ENV_WIN)
     noise_power = noise * 3 * cutoff                   # noise power in that band (flat 2x cutoff + roll-off)
     if fixes.activity_first:
-        band_bw = float(np.mean(_band_filter(fa, cutoff) ** 2)) * fsc       # exact, also where the filter passes the channel's edge
+        band_bw = band_hz                              # exact, also where the filter passes the channel's edge
         noise_power = noise * band_bw
     # Noise-like (OFDM-like: Wi-Fi, LTE, DVB-T): a flat spectrum, an envelope spread like
     # noise's, no carrier. Its envelope fades within each packet (many subcarriers adding up),
@@ -767,12 +844,11 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     packetized = False
     if noise_like:
         w_sm = max(ENV_WIN, int(PACKET_SMOOTH_S / 2 * fsc))
-        env_b = _mavg(np.abs(yb) ** 2, w_sm)
+        env_b = env if fixes.activity_first else _mavg(pw, w_sm)
         min_run = max(min_run, int(PACKET_SMOOTH_S * fsc))
     if fixes.activity_first:
         # the calm envelope; first without knowing what the signal is, then its envelope spread is judged on the
         # true on-time only (noise blips and burst edges made real BLE packets look "OFDM-like")
-        pw = np.abs(yb) ** 2
         base_run = max(MIN_RUN, int(fsc / cutoff))
         bursts, on, w_sm = _calm_bursts(pw, fsc, band_bw, noise_power, base_run)
         if on.sum() > 100 and not bursts.continuous:
@@ -789,7 +865,7 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
         # the envelope cannot change faster than ~1/(2 x cutoff): shorter gaps are noise
         bursts, on = _bursts(env_b, fsc, noise_power, min_run=min_run, frames=not noise_like)
     if on_scale != 1.0 and bursts.continuous:            # on all the time after all: measure the whole capture
-        return inspect(x, fs, offset_hz, width_hz, f_tuned_hz, fixes, _on_only=False)
+        return inspect(x, fs, offset_hz, width_hz, f_tuned_hz, fixes, _on_only=False, _made=made)
     if noise_like:
         bursts.unit = "packet"
     # Fragmentation test (data-driven, for wide signals not caught by the noise-like check, e.g.
@@ -799,7 +875,7 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     elif not bursts.continuous and bursts.count > 20 and obw >= 100e3:
         w2 = max(ENV_WIN, int(PACKET_SMOOTH_S / 2 * fsc))
         mr2 = max(min_run, int(PACKET_SMOOTH_S * fsc))
-        b2, on2 = _bursts(_mavg(np.abs(yb) ** 2, w2), fsc, noise_power, min_run=mr2, frames=False)
+        b2, on2 = _bursts(_mavg(pw, w2), fsc, noise_power, min_run=mr2, frames=False)
         if b2.count and bursts.count >= PACKETIZE_RATIO * b2.count:
             notes.append(f"The envelope fades many times inside each burst ({bursts.count} short pulses merge into "
                          f"{b2.count} bursts when smoothed over {PACKET_SMOOTH_S * 1e6:.0f} us): activity is "
@@ -812,9 +888,9 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     # signal once gave "23 434 pulses" of ~1 us: exactly what the noise there produces.
     bursts_timed = True
     if fixes.activity_first and not bursts.continuous and on.any():
-        env_w = _mavg(np.abs(yb) ** 2, w_sm)
+        env_w = _mavg(pw, w_sm)
         run_w = max(min_run, w_sm // 2)
-        kept, n_bad = _drop_noise_bursts(on, env_w, fsc, lambda q: _band_filter(np.abs(q), cutoff), noise, w_sm, noise_power, run_w)
+        kept, n_bad = _drop_noise_bursts(on, env_w, fsc, lambda m: _band(m, fsc, cutoff)[0], noise, w_sm, noise_power, run_w)
         if n_bad and not kept.any():
             bursts_timed = False
             notes.append(f"Burst timing not measurable: the {n_bad} bursts found are neither longer nor stronger than what noise "
@@ -837,26 +913,28 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
         notes.append(f"Weak signal ({snr:.0f} dB SNR): bandwidth and burst timing are less reliable.")
     # 4. instantaneous frequency (Hz from the centre), on the signal's own band: outside
     #    it there is only noise, which would scramble the phase steps
-    inst = np.angle(yb[1:] * np.conj(yb[:-1])) * fsc / (2 * np.pi)
+    inst = fast.phase_steps(yb) * np.float32(fsc / (2 * np.pi))
     inst = _mavg(inst, ENV_WIN)
     levels = _fsk_levels(inst, on, max(obw, 1e3))
     inside_warning = None
     # 5. symbol rate + constellation (linear modulations only)
-    ys = yc[on] if not bursts.continuous and on.sum() > 1000 else yc
-    mag = np.abs(ys)
-    const_env = mag.std() / (mag.mean() + 1e-20) < CONST_ENV_CV and snr > 15
-    if fixes.own_envelope:
+    # (the symbol rate reads only |x|^2, so the channel is moved to the signal's centre later, for the constellation)
+    only_on = not bursts.continuous and on.sum() > 1000
+    ys, centred = (y[on] if only_on else y), False
+    if not fixes.own_envelope:
+        mag = np.abs(ys)
+        const_env = mag.std() / (mag.mean() + 1e-20) < CONST_ENV_CV and snr > 15
+    else:
         # on the signal's own band (the channel is up to 3x wider and adds noise and neighbours that make any envelope
         # look uneven), and without the part of the spread that noise explains: std^2 ~ N / 2 for a constant |x|
-        n_in = noise_power if fixes.activity_first else noise * float(np.mean(_band_filter(fa, cutoff) ** 2)) * fsc
+        n_in = noise * band_hz
         own = yb
         if cuts:                                         # a touching neighbour was cut away: keep it out of here too
-            fc_ = np.fft.fftfreq(len(y), 1 / fsc) + centre
-            keep = (fc_ >= f[mine].min()) & (fc_ <= f[mine].max())
-            n_in = noise * float(np.mean(np.where(keep, _band_filter(fa, cutoff), 0.0) ** 2)) * fsc
-            own = sp_fft.ifft(Y * keep, workers=-1)
-            ys = own[on] if not bursts.continuous and on.sum() > 1000 else own
-        own_env = np.abs(own[on]) if not bursts.continuous and on.sum() > 1000 else np.abs(own)
+            H, own_hz = _band(len(y), fsc, cutoff, centre, np.nextafter(f[mine].min(), -np.inf), np.nextafter(f[mine].max(), np.inf))
+            n_in = noise * own_hz
+            own = fast.shift(fast.fft(made[2] * H, inverse=True), centre / fsc)
+            ys, centred = (own[on] if only_on else own), True
+        own_env = np.abs(own[on]) if only_on else np.abs(own)
         cv = np.sqrt(max(0.0, float(own_env.var()) - n_in / 2)) / (float(own_env.mean()) + 1e-20)
         # beside a strong steady carrier even a small swing is AM (a sine of depth m gives std/mean = m / sqrt 2)
         limit = AM_MIN_DEPTH / np.sqrt(2) if bursts.continuous and carrier >= AM_MIN_CARRIER else CONST_ENV_CV
@@ -887,7 +965,7 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
     if rs is not None and not bursts.continuous and (~on).sum() >= 4096:
         # a real symbol-rate line exists only while the signal is on; one that is also there in
         # the gaps comes from the receiver (spurs beating together), not from symbols
-        off_db = _line_db_at(yc[~on], fsc, rs)
+        off_db = _line_db_at(y[~on], fsc, rs)
         if off_db is not None and off_db > SYMBOL_LINE_DB - 3:
             notes.append(f"A |x|^2 line at {rs / 1e3:.1f} kHz was ignored: it is also there between the bursts "
                          f"({off_db:.0f} dB), so it comes from the receiver (e.g. spurs beating), not from symbols.")
@@ -921,6 +999,9 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
                      "subcarriers, so there is no single symbol rate or constellation to show; activity is "
                      "measured per packet.")
     elif rs:
+        if not centred:
+            yc = fast.shift(y, centre / fsc)
+            ys = yc[on] if only_on else yc
         const, order, sharp = _constellation(ys, fsc, rs)
         if sharp < PHASE_MIN_SHARPNESS:            # no clear preference: no phase-state hint, no constellation
             notes.append(f"Phase states unclear (the 2nd- and 4th-power lines differ only {sharp:.1f}x): "
@@ -991,12 +1072,10 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
             hints.append({"name": "Phase states", "value": f"{order} ({'QPSK' if order == 4 else 'BPSK'}-like)",
                           "basis": f"the {order}th-power line is {sharp:.1f}x sharper than the other order's"})
     # views for the dashboard (downsampled)
-    t = np.arange(len(y)) / fsc
     nseg = 128
-    fspec, tspec, sxx = sps.spectrogram(y, fsc, nperseg=min(256, max(32, len(y) // nseg)), return_onesided=False, detrend=False,
-                                        noverlap=0, mode="psd")
-    sxx = np.fft.fftshift(sxx, axes=0)
-    cols = sxx[:, :: max(1, sxx.shape[1] // nseg)][:, :nseg]
+    nper = min(256, max(32, len(y) // nseg))
+    fspec, cols = fast.columns(y, fsc, nper, max(1, (len(y) // nper) // nseg), nseg)
+    cols = np.fft.fftshift(cols, axes=0)
     series = {"fs": fsc, "env": env, "yb": yb, "inst": inst, "on": on, "on_db": round(10 * np.log10(noise_power) + ON_DB, 2)}
     views = {
         "spectrum": {"f_hz": _thin(f + offset_hz + f_tuned_hz, 512).tolist(),
@@ -1004,7 +1083,7 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
                      "noise_db": round(10 * np.log10(noise), 2)},
         "spectrogram": {"db": np.round(10 * np.log10(cols.T + 1e-30), 1).tolist(),
                         "f_lo_hz": float(fspec.min() + offset_hz + f_tuned_hz), "f_hi_hz": float(fspec.max() + offset_hz + f_tuned_hz),
-                        "t_s": float(t[-1])},
+                        "t_s": float((len(y) - 1) / fsc)},
         "time": time_views(series),
         "constellation": None if const is None else {"i": _thin(const.real).round(3).tolist(), "q": _thin(const.imag).round(3).tolist()},
     }
@@ -1033,7 +1112,9 @@ def inspect(x: np.ndarray, fs: float, offset_hz: float, width_hz: float, f_tuned
                       envelope_spread=round(spread, 2),
                       symbol_line_db=None if line_db is None else round(line_db, 1),
                       snr_avg_db=round(float(snr_avg), 1) if np.isfinite(snr_avg) else None, on_share=round(on_share, 4) if found else None,
-                      bw26_reliable=bool(bw26_ok), neighbour_hz=None if neighbour is None or not found else round(float(f_tuned_hz + offset_hz + neighbour), 1))
+                      bw26_reliable=bool(bw26_ok), neighbour_hz=None if neighbour is None or not found else round(float(f_tuned_hz + offset_hz + neighbour), 1),
+                      f_lo_hz=round(float(f_tuned_hz + offset_hz + edge_lo), 1) if found else None,
+                      f_hi_hz=round(float(f_tuned_hz + offset_hz + edge_hi), 1) if found else None)
     # The channel I/Q (centred on the requested frequency) is kept for saving, not in to_dict
     r.channel, r.channel_center_hz, r.series = y, f_tuned_hz + offset_hz, series
     return r

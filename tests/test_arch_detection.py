@@ -157,10 +157,11 @@ def test_lost_samples_are_marked_live_and_in_the_recording(tmp_path):
     src.close()
     assert block.gaps_known and block.raw_adc
     d = json.loads(path.read_text())["global"]["tayf:discontinuities"]
-    assert d == [{"sample": 390_000, "kind": "overflow", "lost": None}]                # 39 chunks before it
+    assert [(m["sample"], m["kind"], m["lost"]) for m in d] == [(390_000, "overflow", None)]      # 39 chunks before it
+    assert d[0]["estimated"] and d[0]["lost_s"] >= 0                                   # how much: only an estimate
     rec = SigMFRecording.open(path)
     b = rec.read(385_000, 10_000)
-    assert b.gaps == [{"sample": 5000, "kind": "overflow", "lost": None}] and b.gaps_known
+    assert b.gaps == [{**d[0], "sample": 5000}] and b.gaps_known
     assert rec.read(0, 100_000).gaps == [] and rec.segments()[1][0] == 390_000
 
 

@@ -12,6 +12,8 @@ from typing import Protocol
 
 import numpy as np
 
+from .hackrf_if import redirect
+
 # HackRF gain stages (receive)
 AMP_DB = 14                      # RF amp: on/off, ~14 dB
 LNA_STEPS = list(range(0, 41, 8))   # IF gain 0-40 dB, 8 dB steps
@@ -71,6 +73,7 @@ class HackRFRadio:
         self.dev = SoapySDR.Device()
         if self.dev.getDriverKey().lower() != "hackrf":
             raise RuntimeError(f"Found {self.dev.getDriverKey()}, not a HackRF")
+        redirect.install()               # keeps 2.4 GHz Wi-Fi out of the HackRF's internal stage (hackrf_if)
         self.stream = self.dev.setupStream(SOAPY_SDR_RX, SOAPY_SDR_CS8, [0])
         self.mtu = self.dev.getStreamMTU(self.stream)
         self.serial = dict(self.dev.getHardwareInfo()).get("serial", "")
@@ -84,6 +87,7 @@ class HackRFRadio:
         was = self._active
         if was:
             self.stop()
+        redirect.sample_rate_hz = float(hz)
         self.dev.setSampleRate(self._rx, 0, float(hz))
         self.dev.setBandwidth(self._rx, 0, 0.75 * float(hz))   # anti-alias filter
         if was:

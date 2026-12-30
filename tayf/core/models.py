@@ -37,6 +37,12 @@ class ReceiverSettings:
         return asdict(self)
 
 
+def elapsed_s(sample: int, fs: float, marks: list | None) -> float:
+    """Seconds from sample 0 to `sample`, the time missing at the marks (lost samples) in between included.
+    A mark without `lost_s` (older files, or too little known) adds nothing."""
+    return sample / fs + sum(m.get("lost_s") or 0.0 for m in marks or [] if m["sample"] <= sample)
+
+
 @dataclass
 class IQBlock:
     """A contiguous chunk of complex baseband samples.
@@ -50,10 +56,12 @@ class IQBlock:
     start_time: datetime                # wall-clock time of the first sample
     start_index: int = 0                # position of the first sample in its stream
     # Acquisition facts that travel with the samples (tayf.core.quality)
-    gaps: list = field(default_factory=list)     # discontinuities: {"sample" (in this block), "kind", "lost"}
+    gaps: list = field(default_factory=list)     # {"sample" (in this block), "kind", "lost"[, "lost_s", "estimated"]}
     gaps_known: bool = False            # True: the source reports lost samples, so no gaps means none
     raw_adc: bool = False               # True: samples as they left the ADC (clipping can be counted)
     inherited_quality: dict | None = None        # quality of the capture this (already filtered) file was cut from
+    settings: ReceiverSettings | None = None     # live: the settings these very samples were taken with
+    in_recording: dict | None = None             # live, while recording: the same samples in that file
 
     def __post_init__(self) -> None:
         self.samples = np.asarray(self.samples, dtype=np.complex64)
@@ -76,7 +84,7 @@ class IQBlock:
         return self.center_freq_hz - half, self.center_freq_hz + half
 
     def time_at(self, sample: int) -> datetime:
-        return self.start_time + timedelta(seconds=sample / self.sample_rate_hz)
+        return self.start_time + timedelta(seconds=elapsed_s(sample, self.sample_rate_hz, self.gaps))
 
 
 @dataclass

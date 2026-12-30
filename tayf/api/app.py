@@ -26,8 +26,10 @@ from ..session.manager import SessionManager
 from ..sources.radio import FREQ_RANGE, LNA_STEPS, SAMPLE_RATES, VGA_STEPS, find_hackrf
 from ..sources.sweep import BIN_WIDTHS
 from ..receiver.profile import load_profile
+from ..store import source as raw_source
 from ..store.db import Store
 from ..paths import DATA_DIR
+from ..store.files import CONDITIONS, HELD_OUT, KEEP, RecordingFiles
 from ..store.layout import Layout, make_session_id, parse_session
 from .. import presets, synth
 
@@ -59,6 +61,14 @@ class ImportIn(BaseModel):
 
 class OpenIn(BaseModel):
     recording_id: int
+
+
+class ListenIn(BaseModel):
+    f_hz: float
+    mode: str | None = None             # "WBFM", "NBFM" or "AM"; None = a guess from the frequency
+    bw_hz: float | None = None
+    squelch: bool = True
+    follow: bool = False                # the sound follows the tuning: out of range for a moment is fine
 
 
 class LiveIn(BaseModel):
@@ -109,10 +119,18 @@ class DataSessionIn(BaseModel):
     note: str | None = None             # free text, e.g. "whip under table"
     antenna: str | None = None
     remarks: str | None = None
+    anyway: bool = False                # make a second folder although one of today looks like the same sitting
 
 
 class RecordIn(BaseModel):
     on: bool
+    seconds: float | None = None        # stop by itself after this long
+
+
+class RecordingIn(BaseModel):
+    details: dict | None = None         # name, signal, condition, source, distance_m, remarks
+    session: str | None = None          # move to this data folder ("" = unsorted)
+    antenna_id: str | None = None       # what was on the connector ("" = not known); left out = unchanged
 
 
 class ControlIn(BaseModel):
@@ -153,12 +171,14 @@ def create_app(data_dir: str | Path = DATA_DIR) -> FastAPI:
     store = Store(data_dir / "tayf.db")
 
     def scan() -> None:
-        store.prune_missing_recordings()
-        for folder in layout.recording_folders():
+        for folder in layout.recording_folders():     # first: a file renamed in Explorer is recognised by its ID ...
             store.scan_folder(folder)
+        store.prune_missing_recordings()              # ... then what is really gone is forgotten
+        store.relink_captures(layout.all_meta_files())
 
     scan()
     manager = SessionManager(store, data_dir)
+    files = RecordingFiles(layout, store, lambda: load_profile(data_dir / "receiver"))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -216,7 +236,62 @@ def create_app(data_dir: str | Path = DATA_DIR) -> FastAPI:
             sid = layout.session_of(r["meta_path"])
             r["session"] = sid
             r["folder"] = sid or ("test signals" if Path(r["meta_path"]).parent == layout.test_signals else "unsorted")
+            r.update(files.brief(r["meta_path"]))
         return rows
+
+    @app.get("/api/recordings/choices")
+    def recording_choices():
+        """What the naming form offers."""
+        from ..ml.labels import MOD_CLASSES
+        return {"signals": [*MOD_CLASSES, *HELD_OUT, "several"], "conditions": CONDITIONS}
+
+    def _file_action(fn, rid: int):
+        """Run a change on a recording's files; not while it is open."""
+        try:
+            st = manager.status()
+            if st.get("mode") == "recording" and st.get("recording_id") == rid:
+                raise RuntimeError("This recording is open: go back to Home first")
+            return fn()
+        except KeyError as e:
+            raise HTTPException(404, str(e).strip("'"))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+
+    @app.get("/api/recordings/{rid}")
+    def recording_info(rid: int):
+        try:
+            return files.info(rid)
+        except KeyError as e:
+            raise HTTPException(404, str(e).strip("'"))
+
+    @app.post("/api/recordings/{rid}/check")
+    def check_recording(rid: int, again: bool = False):
+        """Good, or record it again? Measured once and kept in the file."""
+        try:
+            return files.check(rid, again)
+        except KeyError as e:
+            raise HTTPException(404, str(e).strip("'"))
+
+    @app.patch("/api/recordings/{rid}")
+    def update_recording(rid: int, body: RecordingIn):
+        """Name and describe a recording, and / or move it to another data folder."""
+        out = _file_action(lambda: files.update(rid, body.details, KEEP if body.session is None else body.session or None,
+                                                KEEP if body.antenna_id is None else body.antenna_id), rid)
+        if (manager.last_saved or {}).get("id") == rid:
+            manager.last_saved.update(name=out["file"], session=out["folder"], path=str(files.path(rid)))
+            manager._changed()
+        return out
+
+    @app.delete("/api/recordings/{rid}")
+    def delete_recording(rid: int):
+        """To the Recycle Bin."""
+        out = _file_action(lambda: files.delete(rid), rid)
+        if (manager.last_saved or {}).get("id") == rid:
+            manager.last_saved = None
+            manager._changed()
+        return out
 
     @app.post("/api/recordings/import")
     def import_recording(body: ImportIn):
@@ -250,6 +325,18 @@ def create_app(data_dir: str | Path = DATA_DIR) -> FastAPI:
             raise HTTPException(400, "scene must be 'default', 'am' or 'wifi'")
         return {"id": store.add_recording(SigMFRecording.open(meta))}
 
+    # --- saved observations -----------------------------------------------------------
+    @app.get("/api/observations/{oid}")
+    def observation(oid: int):
+        """Where an observation's raw samples are, checked against their hash, and what the model said about it.
+        Verified labels are not here: they are annotations in the recording and capture files."""
+        try:
+            out = raw_source.status(store, layout, oid)
+        except KeyError as e:
+            raise HTTPException(404, str(e).strip("'"))
+        o = store.observation(oid)
+        return {**out, "prediction": {k: o[f"predicted_{k}"] for k in ("label", "score", "status", "model")}}
+
     # --- data sessions (folders that recordings and captures go into) ---------------
     @app.get("/api/datasession")
     def data_session():
@@ -262,6 +349,11 @@ def create_app(data_dir: str | Path = DATA_DIR) -> FastAPI:
         try:
             sid = body.id or make_session_id(body.place or "", body.note or "")
             parse_session(sid)
+            similar = [] if body.anyway or layout.session_dir(sid).exists() else layout.similar_today(sid, body.antenna)
+            if similar:
+                return JSONResponse({"detail": "Today already has a folder for this place and antenna. One sitting belongs in "
+                                               "one folder; the frequency and what you record go into each file's name.",
+                                     "similar": similar}, 409)
             info = layout.set_current(sid, body.antenna, body.remarks or "")
         except ValueError as e:
             raise HTTPException(400, str(e))
@@ -350,11 +442,13 @@ def create_app(data_dir: str | Path = DATA_DIR) -> FastAPI:
     def record(body: RecordIn):
         try:
             if body.on:
-                manager.start_recording()
+                manager.start_recording(body.seconds)
             else:
                 manager.stop_recording()
         except RuntimeError as e:
             raise HTTPException(409, str(e))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
         return manager.status()
 
     @app.delete("/api/session")
@@ -372,10 +466,65 @@ def create_app(data_dir: str | Path = DATA_DIR) -> FastAPI:
             raise HTTPException(400, str(e))
         return manager.status()
 
+    @app.post("/api/session/listen")
+    def listen(body: ListenIn):
+        try:
+            return manager.listen_start(body.f_hz, body.mode, body.bw_hz, body.squelch, body.follow)
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+    @app.get("/api/stations")
+    def stations():
+        """FM stations heard so far, with the names and texts they send."""
+        return manager.stations.table()
+
+    @app.delete("/api/session/listen")
+    def listen_stop():
+        manager.listen_stop()
+        return {"active": False}
+
+    @app.websocket("/ws/audio")
+    async def audio_ws(ws: WebSocket):
+        """Sound of the signal being listened to: binary messages = 16-bit mono at 48 kHz; the text message
+        {"type": "flush"} = throw away what is buffered (another signal, a seek, a pause)."""
+        await ws.accept()
+        cur, seq, gen = None, 0, 0
+        try:
+            while True:
+                now = manager.listener
+                if now is not None and now.ended is not None:
+                    now = None
+                if now is not cur:
+                    if cur:
+                        cur.clients -= 1
+                    if now:
+                        now.clients += 1
+                        seq, gen = max(0, now.seq - 2), now.gen
+                    cur = now
+                    await ws.send_json({"type": "flush"})
+                if cur:
+                    if cur.gen != gen:
+                        gen, seq = cur.gen, cur.seq
+                        await ws.send_json({"type": "flush"})
+                    for seq, data in cur.since(seq):
+                        await ws.send_bytes(data)
+                    await asyncio.sleep(0.015)
+                else:
+                    await ws.send_json({"type": "idle"})        # also notices a closed browser
+                    await asyncio.sleep(0.25)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            if cur:
+                cur.clients -= 1
+
     @app.post("/api/session/inspect")
     def inspect(body: InspectIn):
         try:
-            return manager.inspect(body.track, body.f_hz, body.bw_hz, body.seconds, body.save)
+            r = manager.inspect(body.track, body.f_hz, body.bw_hz, body.seconds, body.save)
+            return JSONResponse(r)              # packed here, not on the thread that sends picture and sound
         except ProcessingError as e:            # a failed step, not a statement about the signal
             return JSONResponse({"detail": str(e), "outcome": e.outcome()}, 409 if e.stage == "capture" else 500)
         except KeyError as e:

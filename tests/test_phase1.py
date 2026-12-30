@@ -81,7 +81,7 @@ def client(tmp_path):
 
 
 def test_api_recording_flow(client):
-    assert len(client.get("/api/antennas").json()) == 5
+    assert len(client.get("/api/antennas").json()) == 6      # five antennas and the 50 ohm load
     assert [a["id"] for a in client.get("/api/antennas", params={"freq_hz": 433.92e6}).json()] \
         == ["whip-5dbi", "telescopic"]
     rid = client.post("/api/recordings/synthetic").json()["id"]

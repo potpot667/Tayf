@@ -29,12 +29,11 @@ import numpy as np
 from ..core.sigmf_io import SigMFRecording, meta_path_for
 from ..dsp.inspect import inspect
 from ..dsp.preprocess import DATASET_V1, cut
+from ..store.files import CONDITIONS, HELD_OUT
 from ..store.layout import parse_session
 from .labels import MOD_CLASSES
 from .spec import CHANNEL_OVERSAMPLE, SNIPPET_LEN
 
-CONDITIONS = ("source on", "source off", "empty band", "50 ohm load")
-HELD_OUT = ("DSSS", "OQPSK-HS", "4FSK-dPMR")   # real labels that are NOT classes (Unknown tests)
 MAX_READ_S = 2.0              # seconds read per check / per label (enough for >= 50 snippets)
 MAX_READ_SAMPLES = 20_000_000
 CHANNEL_RATIO = 4.0           # snippet sample rate / OBW (spec allows 3-8; synthetic examples use 3.5-5.5)
@@ -65,7 +64,15 @@ def session_id_of(path: str | Path) -> str | None:
 
 LABEL_COLUMNS = ["file", "kind", "label", "condition", "frequency_MHz", "width_kHz", "from_s", "to_s", "distance_m",
                  "source", "config", "twin", "verified", "quality", "reasons", "snr_dB", "obw_kHz",
-                 "antenna", "lna_dB", "vga_dB", "labelled"]
+                 "antenna", "lna_dB", "vga_dB", "labelled",
+                 "recording_id", "segment_id", "sample_start", "sample_end", "freq_lower_Hz", "freq_upper_Hz"]
+# Only labels, i.e. what a person states about a source, with "verified" yes or no. What the model says
+# (tayf:prediction in a capture, predicted_* in the database) never enters this table or the annotations.
+
+
+def _segment_of(meta: dict, sample: int) -> str | None:
+    caps = [c for c in meta.get("captures", []) if c.get("core:sample_start", 0) <= sample]
+    return max(caps, key=lambda c: c.get("core:sample_start", 0)).get("tayf:segment_id") if caps else None
 
 
 def write_labels_csv(folder: str | Path) -> Path:
@@ -90,7 +97,9 @@ def write_labels_csv(folder: str | Path) -> Path:
                              a.get("tayf:distance_m"), a.get("tayf:source_device"), a.get("tayf:config"), a.get("tayf:twin"),
                              a.get("tayf:label_verified"), a.get("tayf:quality"), "; ".join(a.get("tayf:quality_reasons") or []),
                              ev.get("snr_db"), round(ev["obw_hz"] / 1e3, 1) if ev.get("obw_hz") else None,
-                             g.get("tayf:antenna_id"), g.get("tayf:lna_gain_db"), g.get("tayf:vga_gain_db"), a.get("tayf:labelled")])
+                             g.get("tayf:antenna_id"), g.get("tayf:lna_gain_db"), g.get("tayf:vga_gain_db"), a.get("tayf:labelled"),
+                             g.get("tayf:recording_id"), _segment_of(meta, a.get("core:sample_start", 0)), a.get("core:sample_start", 0),
+                             a.get("core:sample_start", 0) + a.get("core:sample_count", 0), lo, hi])
     out = folder / "labels.csv"
     with open(out, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
@@ -200,7 +209,7 @@ def _verdict(ev: dict, condition: str, twin_ev: dict | None, verified: bool = Tr
     return ("good" if ok else "check"), why
 
 
-def annotate(path: str | Path, label: str, session: str | None, f_hz: float, bw_hz: float, condition: str = "source on",
+def annotate(path: str | Path, label: str, session: str | None, f_hz: float, bw_hz: float, condition: str | None = None,
              source: str = "", config: str = "", t0_s: float = 0.0, t1_s: float | None = None,
              twin: str | Path | None = None, distance_m: float | None = None, family: str | None = None,
              notes: str = "", verified: bool = True, labels_csv: str | Path | None = AUTO) -> dict:
@@ -209,7 +218,8 @@ def annotate(path: str | Path, label: str, session: str | None, f_hz: float, bw_
     router); such spans are kept for looking at but never count as 'good'.
 
     session: None = the session of the folder the file is in (data/sessions/<id>/...); given, it
-    must match that folder. labels_csv: AUTO = regenerate the session's labels.csv; a path =
+    must match that folder. condition, source and distance_m default to what was said about the recording
+    when it was named (tayf:details; else "source on"). labels_csv: AUTO = regenerate the session's labels.csv; a path =
     append one row there (tests); None = no table."""
     own = session_id_of(path)
     if session is None:
@@ -219,6 +229,10 @@ def annotate(path: str | Path, label: str, session: str | None, f_hz: float, bw_
     elif own is not None and own != session:
         raise ValueError(f"This file belongs to session {own}, not {session}")
     parse_session(session)
+    said = _open(path).meta["global"].get("tayf:details") or {}
+    condition = condition or said.get("condition") or "source on"
+    source = source or said.get("source") or ""
+    distance_m = said.get("distance_m") if distance_m is None else distance_m
     if condition not in CONDITIONS:
         raise ValueError(f"condition must be one of {CONDITIONS}")
     if label not in MOD_CLASSES and label not in HELD_OUT:
@@ -237,6 +251,7 @@ def annotate(path: str | Path, label: str, session: str | None, f_hz: float, bw_
            "core:label": label, "tayf:session": session, "tayf:condition": condition,
            "tayf:family": family, "tayf:source_device": source, "tayf:config": config,
            "tayf:twin": Path(twin).name.removesuffix(".sigmf-meta") if twin else None,
+           "tayf:twin_id": _open(twin).recording_id if twin else None,
            "tayf:distance_m": distance_m, "tayf:evidence": ev, "tayf:twin_evidence": twin_ev,
            "tayf:label_verified": verified, "tayf:quality": quality, "tayf:quality_reasons": why, "tayf:notes": notes,
            "tayf:labelled": datetime.now(timezone.utc).isoformat(timespec="seconds")}

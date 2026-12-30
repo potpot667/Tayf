@@ -32,6 +32,7 @@ from fractions import Fraction
 import numpy as np
 
 from . import evidence as ev
+from . import fast
 
 MAX_S = 0.5                       # of the capture used per check
 # useful-symbol lengths (seconds) of common OFDM systems
@@ -91,19 +92,27 @@ def _cp_where(y: np.ndarray, P: np.ndarray, fs: float, offset_hz: float, bw_hz: 
                     f"{len(t_iv)} of {nb} blocks of {1e3 * L / fs:g} ms with the prefix")
 
 
-def _baseband(x: np.ndarray, fs: float, offset_hz: float, bw_hz: float | None = None, max_s: float = MAX_S) -> np.ndarray:
+def _baseband(x: np.ndarray, fs: float, offset_hz: float, bw_hz: float | None = None, max_s: float = MAX_S, fs_out: float | None = None) -> np.ndarray:
     """The signal moved to 0 Hz, DC (the LO spike = the mean of the raw capture) removed first,
-    band-limited to bw_hz by an FFT mask when given."""
+    band-limited to bw_hz by an FFT mask when given (and brought to fs_out in the same step: only the kept bins go back)."""
     x = x[:int(max_s * fs)].astype(np.complex64)
     x = x - x.mean()
+    if fs_out:
+        fr = Fraction(fs_out / fs).limit_denominator(200)
+        x = x[:len(x) // (200 * fr.denominator) * (200 * fr.denominator)]       # a length whose decimated length is whole
     n = len(x)
-    t = np.arange(n) / fs
-    y = x * np.exp(-2j * np.pi * offset_hz * t).astype(np.complex64)
-    if bw_hz:
-        from scipy import fft as sfft
-        Y = sfft.fft(y, workers=-1)
-        Y[np.abs(sfft.fftfreq(n, 1 / fs)) > bw_hz / 2] = 0
-        y = sfft.ifft(Y, workers=-1).astype(np.complex64)
+    y = fast.shift(x, offset_hz / fs)
+    if bw_hz and (bw_hz < fs or fs_out):                    # wider than the capture: nothing to cut
+        Y = fast.fft(y)
+        k = min(int(np.floor(bw_hz / 2 * n / fs)), (n - 1) // 2)
+        m = n * fr.numerator // fr.denominator if fs_out else n
+        if fs_out:
+            Z = np.zeros(m, np.complex64)
+            Z[:k + 1], Z[m - k:] = Y[:k + 1], Y[n - k:]
+            Y = Z * np.float32(m / n)
+        else:
+            Y[k + 1:n - k] = 0
+        y = fast.fft(Y, inverse=True)
     return y
 
 
@@ -114,9 +123,10 @@ def ofdm_cyclic_prefix(x: np.ndarray, fs: float, offset_hz: float, bw_hz: float)
     y = _baseband(x, fs, offset_hz, bw_hz)
     n = len(y)
     from scipy import fft as sfft
-    nf = sfft.next_fast_len(2 * n)
-    P = np.abs(sfft.fft(y, nf, workers=-1)) ** 2
-    R = np.abs(sfft.ifft(P, workers=-1)[:n // 4])          # |autocorrelation| for lags 0 .. n/4
+    most = max([round(tu * fs) for tu in OFDM_NUMEROLOGIES.values() if 3 * round(tu * fs) < n // 4], default=16)
+    R = np.zeros(n // 4)                                   # |autocorrelation|, for the lags that are read
+    m = min(len(R), 2 * int(most) + 8)
+    R[:m] = np.abs(fast.autocorrelation(y, m))
     r0 = R[0] + 1e-30
     best = None
     for name, tu in OFDM_NUMEROLOGIES.items():
@@ -139,6 +149,7 @@ def ofdm_cyclic_prefix(x: np.ndarray, fs: float, offset_hz: float, bw_hz: float)
     text = (f"self-correlation at {best['lag_us']} us ({best['system']} symbol): {best['z']:.0f} sigma over the "
           f"neighbouring lags, {100 * best['rho']:.1f} % of the power"
           + ("" if best["z_at_2x"] < best["z"] / 2 else f"; repeats at twice the lag ({best['z_at_2x']:.0f} sigma): periodic, not a prefix"))
+    P = fast.power(fast.fft(np.r_[y, np.zeros(sfft.next_fast_len(2 * n) - n, np.complex64)])) if ok else None
     where = _cp_where(y, P, fs, offset_hz, bw_hz, int(round(best["lag_us"] * 1e-6 * fs))) if ok else None
     return _out("OFDM cyclic prefix", "pass" if ok else "fail", best, text, where)
 
@@ -253,7 +264,7 @@ def ble_identity(x: np.ndarray, fs: float, fc: float, f_center_hz: float) -> dic
     if fs < 2.5e6:
         return _out("BLE decode", "not_applicable", evidence="capture narrower than a BLE channel")
     # up to 1 s: advertising events repeat every 20 ms - 10 s
-    y = _resample(_baseband(x, fs, BLE_ADV_MHZ[ch] * 1e6 - fc, 1.6e6, max_s=1.0), fs, SPS * 1e6)
+    y = _baseband(x, fs, BLE_ADV_MHZ[ch] * 1e6 - fc, 1.6e6, max_s=1.0, fs_out=SPS * 1e6)
     pk = find_packets(y, SPS * 1e6, ch)
     good = [p for p in pk if p["crc_ok"]]
     if not good:
